@@ -32,15 +32,10 @@ done
 need() { command -v "$1" >/dev/null 2>&1 || { echo "缺少命令：$1" >&2; exit 1; }; }
 need curl
 
-# 本机若有网络加速脚本，下载前先加载。它会设上 proxy 变量，
-# 而 curl 走这个代理反而连不上，所以加载完立刻清掉。
-# 只在这个文件存在时生效，别的机器上什么都不做。
+# 清掉可能残留的代理变量。AutoDL 学术加速已停止维护，不再 source
+# /etc/network_turbo；残留的 http_proxy 会让 curl 连不上。
 setup_network() {
-  [ -f /etc/network_turbo ] || return 0
-  # shellcheck disable=SC1091
-  . /etc/network_turbo
-  unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY
-  echo "已加载 /etc/network_turbo，并清掉 proxy 变量"
+  unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY
 }
 
 # uv 是唯一的外部依赖。没有就装：装在 ~/.local/bin，不用 sudo。

@@ -76,9 +76,9 @@ cd websync           # 本仓库根目录，目录名随 clone 而定
 INSTALL_DIR=/opt/bin ./install.sh   # 装到别处，此时需要它在 PATH 里
 ```
 
-**网络。** 本机若有 `/etc/network_turbo`，脚本会在下载前加载它，
-然后清掉 `http_proxy` / `https_proxy`——它设的代理会让 curl 连不上。
-文件不存在时什么都不做。
+**网络。** 下载前脚本会清掉 `http_proxy` / `https_proxy` 等代理变量。
+AutoDL 学术加速已停止维护，脚本不再 source `/etc/network_turbo`；
+残留的代理变量会让 curl 连不上。
 
 注意 `bin/` 在 gitignore 里。用 `cp -r` 复制目录会带走它，
 `git clone` 不会，克隆后要跑一次 `./install.sh`。
