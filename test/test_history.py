@@ -5,7 +5,11 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from websync import history
+
+pytestmark = [pytest.mark.fast]
 
 
 def test_record_dir_counts_and_floats_up(tmp_path: Path) -> None:

@@ -9,6 +9,8 @@ import pytest
 from websync import config as config_module
 from websync.errors import KIND_CONFIG, WebSyncError
 
+pytestmark = [pytest.mark.fast]
+
 
 def _write(path: Path, text: str) -> Path:
     path.write_text(text, encoding="utf-8")

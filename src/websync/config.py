@@ -22,6 +22,22 @@ NOISE_SUFFIXES = ("-wal", "-shm", "-journal", ".part", ".sha256")
 DEFAULT_SQLITE3 = "sqlite3"
 DEFAULT_GOQUARK_CONFIG = "config/goquark.json"
 
+PROVIDER_QUARK = "quark"
+PROVIDER_GDRIVE = "gdrive"
+SUPPORTED_PROVIDERS = (PROVIDER_QUARK, PROVIDER_GDRIVE)
+DEFAULT_PROVIDER = PROVIDER_QUARK
+
+DEFAULT_RCLONE_CONFIG = "config/rclone.conf"
+DEFAULT_GDRIVE_REMOTE = "gdrive:"
+DEFAULT_GDRIVE_ROOT = ""
+DEFAULT_GDRIVE_TRANSFERS = 4
+DEFAULT_GDRIVE_MULTI_THREAD_STREAMS = 8
+DEFAULT_GDRIVE_CHUNK_SIZE = "64M"
+DEFAULT_GDRIVE_FAST_LIST = True
+DEFAULT_GDRIVE_RETRIES = 3
+DEFAULT_GDRIVE_LOW_LEVEL_RETRIES = 10
+DEFAULT_GDRIVE_ARCHIVE_DIRS = True
+
 CONFIG_TEMPLATE = """\
 # WebSync 配置。跟着项目走，复制整个目录即可使用。
 # 位置：<项目>/config/config.toml（可用环境变量 WEBSYNC_CONFIG 覆盖）
@@ -29,7 +45,11 @@ CONFIG_TEMPLATE = """\
 # 相对路径一律相对项目根目录解析，不随调用时的工作目录变化。
 
 [remote]
-# 夸克网盘上的中转目录。
+# 默认中转仓 Provider。可选 quark 或 gdrive，缺省按 quark 兼容旧配置。
+# 也可用 `websync --provider quark|gdrive ...` 临时覆盖。
+provider = "quark"
+# 逻辑远端中转目录。两种 Provider 都使用 /... 风格。
+# quark 映射到夸克网盘路径；gdrive 映射到 remote + root 之下的子路径。
 dir = "/我的项目/db"
 
 [local]
@@ -40,19 +60,66 @@ db_dir = "../../server/db/database"
 download_dir = "~/download"
 
 [tools]
-# 留空表示按名字在 PATH 与 ~/.local/bin 里自动探测。
+# 夸克工具。留空表示按名字在 PATH 与 ~/.local/bin 里自动探测。
+# 显式写含路径分隔符的相对路径时，按项目根解析为绝对路径；裸名仍走探测。
+# 使用 gdrive 时不需要安装 kuake 与 goquark，这两项可留空。
 kuake_bin = ""
 goquark_bin = ""
 sqlite3_bin = "sqlite3"
 # goquark 的登录态。kuake 缺凭证时复用这里面同一对 cookie。
 # 放项目里，整包复制就能用。含会话 cookie，等同密码，不入 git。
 goquark_config = "config/goquark.json"
+
+[providers.gdrive]
+# Google Drive + rclone 配置。使用 quark 时本段也会校验，但不会调用 rclone。
+# rclone 可执行文件。留空表示依次在项目 bin/、PATH、~/.local/bin 里探测。
+# 显式写含路径分隔符的相对路径（如 bin/rclone）按项目根解析为绝对路径。
+rclone_bin = ""
+# 独立的 rclone.conf 路径，相对项目根解析。权限建议 600，不入 git。
+# 文件里含 OAuth token，等同密码；WebSync 不会打印它的内容。
+rclone_config = "config/rclone.conf"
+# rclone remote 必须写成 `<remote名>:` 或 `<remote名>:子路径`。
+# remote 名不能含空白、斜杠或 ..；子路径与 root 不能含 .. 段或控制字符。
+remote = "gdrive:"
+# 可选逻辑根路径，拼接在 remote 子路径之后、[remote].dir 之前。
+# 可带前导 /；会同时按 / 与反斜杠拆分拒绝 .. 段。
+root = ""
+# 传输并发与分块参数。均为显式配置，启动期校验。
+transfers = 4
+multi_thread_streams = 8
+drive_chunk_size = "64M"
+fast_list = true
+retries = 3
+low_level_retries = 10
+# 目录上传默认打包为不压缩 .tar，并带 .sha256 旁文件。
+# 可用 `websync upload --no-archive` 临时关闭，改为逐文件上传。
+archive_dirs = true
 """
+
+
+@dataclass(frozen=True)
+class GdriveConfig:
+    remote: str
+    root: str
+    rclone_bin: str
+    rclone_config: Path
+    transfers: int
+    multi_thread_streams: int
+    drive_chunk_size: str
+    fast_list: bool
+    retries: int
+    low_level_retries: int
+    archive_dirs: bool
+
+    @property
+    def remote_name(self) -> str:
+        return self.remote.split(":", 1)[0]
 
 
 @dataclass(frozen=True)
 class Config:
     path: Path
+    provider: str
     remote_dir: str
     db_dir: Path | None
     download_dir: Path
@@ -60,6 +127,7 @@ class Config:
     goquark_bin: str
     sqlite3_bin: str
     goquark_config: Path
+    gdrive: GdriveConfig
 
     def start_dir(self) -> Path:
         """下载目录。本地窗口一打开就落在这里。"""
@@ -104,8 +172,220 @@ def _absolute(raw: str) -> Path:
     return (project_root() / path).resolve()
 
 
-def load(path: Path | None = None) -> Config:
-    """读取并校验配置。缺失或非法一律抛错，不做默认值兜底。"""
+def _string(table: dict, key: str, label: str, problems: list[str]) -> str | None:
+    value = table.get(key)
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        problems.append(f"{label} 必须是字符串")
+        return None
+    return value.strip()
+
+
+def _integer(
+    table: dict,
+    key: str,
+    default: int,
+    label: str,
+    problems: list[str],
+    *,
+    minimum: int,
+) -> int:
+    value = table.get(key, default)
+    if isinstance(value, bool) or not isinstance(value, int):
+        problems.append(f"{label} 必须是整数，收到 {value!r}")
+        return default
+    if value < minimum:
+        problems.append(f"{label} 不能小于 {minimum}，收到 {value}")
+        return default
+    return value
+
+
+def _boolean(table: dict, key: str, default: bool, label: str, problems: list[str]) -> bool:
+    value = table.get(key, default)
+    if not isinstance(value, bool):
+        problems.append(f"{label} 必须是 true 或 false，收到 {value!r}")
+        return default
+    return value
+
+
+def _size_suffix(raw: str) -> bool:
+    """rclone 的 SizeSuffix：正数加可选单位，如 64M / 256M / 1G。"""
+    if not raw:
+        return False
+    number = raw[:-1] if raw[-1].isalpha() else raw
+    unit = raw[-1].upper() if raw[-1].isalpha() else ""
+    if unit and unit not in "KMGTP":
+        return False
+    if not number.isdigit() or int(number) <= 0:
+        return False
+    return True
+
+
+def _has_control(text: str) -> bool:
+    return any(ord(char) < 32 or ord(char) == 127 for char in text)
+
+
+def _check_path_fragment(raw: str, label: str, problems: list[str]) -> None:
+    """按 / 与反斜杠同时拆分，拒绝 .. 段与控制字符。"""
+    if _has_control(raw):
+        problems.append(f"{label} 不能包含控制字符")
+    if any(part == ".." for part in raw.replace("\\", "/").split("/")):
+        problems.append(f"{label} 不能包含 ..：{raw}")
+
+
+def _binary_setting(raw: str) -> str:
+    """显式相对二进制路径按项目根解析；裸名留给 tools 探测 PATH。"""
+    value = raw.strip()
+    if not value:
+        return ""
+    if "/" in value or "\\" in value:
+        return str(_absolute(value))
+    return value
+
+
+def _logical_remote_dir(raw: str, label: str, problems: list[str]) -> str:
+    trimmed = raw.strip()
+    if not trimmed:
+        problems.append(f"{label} 不能为空")
+        return ""
+    if _has_control(trimmed):
+        problems.append(f"{label} 不能包含控制字符")
+    if "\\" in trimmed:
+        problems.append(f"{label} 不能包含反斜杠：{trimmed}")
+    if not trimmed.startswith("/"):
+        problems.append(f"{label} 必须以 / 开头：{trimmed}")
+        return trimmed
+    if any(part == ".." for part in trimmed.split("/")):
+        problems.append(f"{label} 不能包含 ..：{trimmed}")
+    return trimmed
+
+
+def _parse_gdrive(raw: dict, problems: list[str]) -> GdriveConfig:
+    section = raw.get("providers")
+    table: object = None
+    if isinstance(section, dict):
+        table = section.get("gdrive")
+        if table is not None and not isinstance(table, dict):
+            problems.append("[providers.gdrive] 必须是表")
+            table = None
+    gdrive_table: dict = table if isinstance(table, dict) else {}
+
+    remote_raw = _string(gdrive_table, "remote", "[providers.gdrive].remote", problems)
+    remote = DEFAULT_GDRIVE_REMOTE if remote_raw is None else remote_raw
+    if not remote:
+        problems.append("[providers.gdrive].remote 不能为空")
+    elif ":" not in remote:
+        problems.append(
+            f"[providers.gdrive].remote 必须形如 gdrive: 或 gdrive:子路径：{remote}"
+        )
+    else:
+        name, subpath = remote.split(":", 1)
+        if (
+            not name
+            or any(char.isspace() for char in name)
+            or _has_control(name)
+            or name in (".", "..")
+            or any(char in name for char in "/\\")
+        ):
+            problems.append(f"[providers.gdrive].remote 的 remote 名不合法：{remote}")
+        _check_path_fragment(
+            subpath, "[providers.gdrive].remote 子路径", problems
+        )
+
+    root_raw = _string(gdrive_table, "root", "[providers.gdrive].root", problems)
+    root = DEFAULT_GDRIVE_ROOT if root_raw is None else root_raw
+    _check_path_fragment(root, "[providers.gdrive].root", problems)
+
+    rclone_bin_raw = _string(gdrive_table, "rclone_bin", "[providers.gdrive].rclone_bin", problems)
+    rclone_bin = _binary_setting("" if rclone_bin_raw is None else rclone_bin_raw)
+
+    rclone_config_raw = _string(
+        gdrive_table, "rclone_config", "[providers.gdrive].rclone_config", problems
+    )
+    if rclone_config_raw is None:
+        rclone_config_raw = DEFAULT_RCLONE_CONFIG
+    if not rclone_config_raw:
+        problems.append("[providers.gdrive].rclone_config 不能为空")
+        rclone_config = _absolute(DEFAULT_RCLONE_CONFIG)
+    else:
+        rclone_config = _absolute(rclone_config_raw)
+
+    transfers = _integer(
+        gdrive_table,
+        "transfers",
+        DEFAULT_GDRIVE_TRANSFERS,
+        "[providers.gdrive].transfers",
+        problems,
+        minimum=1,
+    )
+    streams = _integer(
+        gdrive_table,
+        "multi_thread_streams",
+        DEFAULT_GDRIVE_MULTI_THREAD_STREAMS,
+        "[providers.gdrive].multi_thread_streams",
+        problems,
+        minimum=1,
+    )
+    chunk_raw = _string(
+        gdrive_table, "drive_chunk_size", "[providers.gdrive].drive_chunk_size", problems
+    )
+    chunk = DEFAULT_GDRIVE_CHUNK_SIZE if chunk_raw is None else chunk_raw
+    if not _size_suffix(chunk):
+        problems.append(
+            f"[providers.gdrive].drive_chunk_size 必须是正整数加可选单位（K/M/G/T/P）：{chunk}"
+        )
+    fast_list = _boolean(
+        gdrive_table,
+        "fast_list",
+        DEFAULT_GDRIVE_FAST_LIST,
+        "[providers.gdrive].fast_list",
+        problems,
+    )
+    retries = _integer(
+        gdrive_table,
+        "retries",
+        DEFAULT_GDRIVE_RETRIES,
+        "[providers.gdrive].retries",
+        problems,
+        minimum=0,
+    )
+    low_level_retries = _integer(
+        gdrive_table,
+        "low_level_retries",
+        DEFAULT_GDRIVE_LOW_LEVEL_RETRIES,
+        "[providers.gdrive].low_level_retries",
+        problems,
+        minimum=0,
+    )
+    archive_dirs = _boolean(
+        gdrive_table,
+        "archive_dirs",
+        DEFAULT_GDRIVE_ARCHIVE_DIRS,
+        "[providers.gdrive].archive_dirs",
+        problems,
+    )
+
+    return GdriveConfig(
+        remote=remote,
+        root=root,
+        rclone_bin=rclone_bin,
+        rclone_config=rclone_config,
+        transfers=transfers,
+        multi_thread_streams=streams,
+        drive_chunk_size=chunk,
+        fast_list=fast_list,
+        retries=retries,
+        low_level_retries=low_level_retries,
+        archive_dirs=archive_dirs,
+    )
+
+
+def load(path: Path | None = None, *, provider: str | None = None) -> Config:
+    """读取并校验配置。缺失或非法一律抛错，不做默认值兜底。
+
+    ``provider`` 是命令行全局覆盖值；传入时先校验，再覆盖配置默认值。
+    """
     target = path or config_path()
     if not target.is_file():
         raise WebSyncError(
@@ -122,6 +402,7 @@ def load(path: Path | None = None) -> Config:
     remote = raw.get("remote", {})
     local = raw.get("local", {})
     tools = raw.get("tools", {})
+    providers = raw.get("providers", {})
 
     if "databases" in raw:
         problems.append("[databases] 已取消：上传目录里的文件都会列出，不用登记")
@@ -135,12 +416,30 @@ def load(path: Path | None = None) -> Config:
     if not isinstance(tools, dict):
         problems.append("[tools] 必须是表")
         tools = {}
+    if not isinstance(providers, dict):
+        problems.append("[providers] 必须是表")
 
-    remote_dir = str(remote.get("dir", "")).strip()
-    if not remote_dir:
-        problems.append("[remote].dir 不能为空")
-    elif not remote_dir.startswith("/"):
-        problems.append(f"[remote].dir 必须以 / 开头：{remote_dir}")
+    configured_provider = _string(remote, "provider", "[remote].provider", problems)
+    selected_provider = (
+        DEFAULT_PROVIDER if configured_provider is None else configured_provider.strip().lower()
+    )
+    if provider is not None:
+        override = provider.strip().lower()
+        if override not in SUPPORTED_PROVIDERS:
+            problems.append(
+                f"--provider 只接受 {' / '.join(SUPPORTED_PROVIDERS)}，收到 {provider}"
+            )
+        else:
+            selected_provider = override
+    if selected_provider not in SUPPORTED_PROVIDERS:
+        problems.append(
+            f"[remote].provider 只接受 {' / '.join(SUPPORTED_PROVIDERS)}，"
+            f"收到 {configured_provider!r}"
+        )
+
+    remote_dir = _logical_remote_dir(
+        str(remote.get("dir", "")), "[remote].dir", problems
+    )
 
     db_dir_raw = str(local.get("db_dir", "")).strip()
     db_dir = _absolute(db_dir_raw) if db_dir_raw else None
@@ -152,18 +451,21 @@ def load(path: Path | None = None) -> Config:
     if not download_raw:
         problems.append("[local].download_dir 不能为空")
 
-    sqlite3_bin = str(tools.get("sqlite3_bin", "")).strip() or DEFAULT_SQLITE3
-    kuake_bin = str(tools.get("kuake_bin", "")).strip()
-    goquark_bin = str(tools.get("goquark_bin", "")).strip()
+    sqlite3_bin = _binary_setting(str(tools.get("sqlite3_bin", ""))) or DEFAULT_SQLITE3
+    kuake_bin = _binary_setting(str(tools.get("kuake_bin", "")))
+    goquark_bin = _binary_setting(str(tools.get("goquark_bin", "")))
     goquark_config = _absolute(
         str(tools.get("goquark_config", "")).strip() or DEFAULT_GOQUARK_CONFIG
     )
+
+    gdrive = _parse_gdrive(raw, problems)
 
     if problems:
         raise WebSyncError(KIND_CONFIG, f"配置有问题：{target}", problems=problems)
 
     return Config(
         path=target,
+        provider=selected_provider,
         remote_dir=remote_dir,
         db_dir=db_dir,
         download_dir=download_dir,
@@ -171,6 +473,7 @@ def load(path: Path | None = None) -> Config:
         goquark_bin=goquark_bin,
         sqlite3_bin=sqlite3_bin,
         goquark_config=goquark_config,
+        gdrive=gdrive,
     )
 
 

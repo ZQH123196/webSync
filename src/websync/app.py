@@ -9,11 +9,16 @@
 
 from __future__ import annotations
 
+import asyncio
+import concurrent.futures
 import re
+import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime
+from functools import partial
 from pathlib import Path
+from typing import Any, Callable
 
 from rich.markup import escape
 from textual import work
@@ -37,10 +42,18 @@ from .config import Config, is_visible
 from .errors import KIND_TRANSFER, Cancelled, WebSyncError
 from .guide import build_help_text
 from .naming import BEIJING, human_size, make_prefix, snapshot_name
-from .transfer import CancelToken, Progress
+from .providers import provider_label
+from .transfer import (
+    CancelToken,
+    Progress,
+    register_abort_listener,
+    terminate_active_commands,
+    unregister_abort_listener,
+)
 
 LOG_LINES = 8
 CELL_LIMIT = 48
+UI_CALL_TIMEOUT = 1.0
 
 CSS = """
 Screen { layout: vertical; }
@@ -231,12 +244,14 @@ class UploadConfirmScreen(ModalScreen[bool]):
         remote_dir: str,
         free_bytes: int | None,
         preview_name: str,
+        provider_note: str = "",
     ) -> None:
         super().__init__()
         self._source = source
         self._remote_dir = remote_dir
         self._free_bytes = free_bytes
         self._preview_name = preview_name
+        self._provider_note = provider_note
 
     def _free_note(self, size: int) -> str:
         if self._free_bytes is None:
@@ -257,6 +272,8 @@ class UploadConfirmScreen(ModalScreen[bool]):
             "4. 上传后核对远端字节数。远端有同名文件直接拒绝，不覆盖。",
             self._free_note(size),
         ]
+        if self._provider_note:
+            lines.insert(0, self._provider_note)
         with Vertical(id="dialog-wide"):
             yield Label("上传前确认", id="dialog-title")
             yield Label(
@@ -305,6 +322,8 @@ class WebSyncApp(App[None]):
         super().__init__()
         self.config = config
         self.toolset = ops.resolve_tools(config)
+        self.provider = ops.resolve_provider(config, self.toolset)
+        self.provider_label = provider_label(config.provider)
         self.remote_path = config.remote_dir
         self.local_path = config.start_dir()
         self.remote_rows: list[Row] = []
@@ -312,8 +331,12 @@ class WebSyncApp(App[None]):
         self.active = "remote"
         self.busy = False
         self.cancel_token = CancelToken()
+        self._refresh_tokens: set[CancelToken] = set()
+        self._shutdown_requested = False
+        self._abort_listener = self._handle_abort
         self.history = history.History.open()
         self._log_lines: list[str] = []
+        self._last_auto_prefix = ""
 
     def compose(self) -> ComposeResult:
         yield Header()
@@ -333,6 +356,7 @@ class WebSyncApp(App[None]):
         yield Footer()
 
     def on_mount(self) -> None:
+        register_abort_listener(self._abort_listener)
         # 下载目录第一次可能还不存在。建不出来就留给列表去报错，不吞掉。
         try:
             self.local_path.mkdir(parents=True, exist_ok=True)
@@ -352,7 +376,9 @@ class WebSyncApp(App[None]):
     # ---------------- 标题与高亮 ----------------
 
     def _render_titles(self) -> None:
-        self.query_one("#remote-title", Label).update(escape(f"远端 1 · {self.remote_path}"))
+        self.query_one("#remote-title", Label).update(
+            escape(f"远端 1 · {self.provider_label} · {self.remote_path}")
+        )
         self.query_one("#local-title", Label).update(escape(f"本地 2 · {self.local_path}"))
         self._update_inbox()
 
@@ -362,7 +388,9 @@ class WebSyncApp(App[None]):
         两行分开写：路径可能很长，混在一行会把提示挤掉。
         """
         upload = self.config.db_dir or "未配置"
-        paths = f"上传目录: {upload}    下载到 {self.local_path}"
+        paths = (
+            f"通道: {self.provider_label}    上传目录: {upload}    下载到 {self.local_path}"
+        )
         self.query_one("#inbox-bar", Static).update(escape(paths))
         self.query_one("#hint-bar", Static).update(
             escape(self._selection_hint(pane or self.active))
@@ -383,6 +411,13 @@ class WebSyncApp(App[None]):
         if row.name == "..":
             return ".. 是上级目录：按 Enter"
         if row.is_dir:
+            if (
+                self.provider.supports_archive
+                and self.config.gdrive.archive_dirs
+            ):
+                return f"选中 {row.name}/：按 u 打包成不压缩 .tar 上传（归档模式）"
+            if self.provider.supports_archive:
+                return f"选中 {row.name}/：按 u 逐文件上传整个目录（归档已关闭）"
             return f"选中 {row.name}/：按 u 整个目录上传"
         if export.is_sqlite(Path(str(row.path))):
             return f"选中 {row.name}：按 u 导出快照再上传，trans-app 不用停"
@@ -403,6 +438,65 @@ class WebSyncApp(App[None]):
             self._update_inbox(pane)
 
     # ---------------- 渲染 ----------------
+
+    def _begin_closing(self) -> None:
+        self._shutdown_requested = True
+        self.cancel_token.cancel()
+        for token in tuple(self._refresh_tokens):
+            token.cancel()
+
+    def _handle_abort(self) -> None:
+        self._begin_closing()
+        loop = self._loop
+        if loop is not None and not loop.is_closed():
+            try:
+                # 信号处理器返回后可能恢复阻塞的 selector，需要 self-pipe 唤醒。
+                loop.call_soon_threadsafe(self._request_exit)
+                return
+            except RuntimeError:
+                pass
+        self._request_exit()
+
+    def _request_exit(self) -> None:
+        if not self._exit:
+            self.exit()
+
+    def _call_ui(
+        self, callback: Callable[..., Any], *args: Any, **kwargs: Any
+    ) -> Any:
+        """后台线程安全调用主线程；应用关闭时直接放弃并限时等待。"""
+        if self._shutdown_requested:
+            return None
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            return None
+        callback_with_args = partial(callback, *args, **kwargs)
+
+        async def run_callback() -> Any:
+            if self._shutdown_requested:
+                return None
+            with self._context():
+                return callback_with_args()
+
+        try:
+            future = asyncio.run_coroutine_threadsafe(run_callback(), loop)
+        except RuntimeError:
+            return None
+        try:
+            return future.result(timeout=UI_CALL_TIMEOUT)
+        except (
+            concurrent.futures.CancelledError,
+            concurrent.futures.TimeoutError,
+            asyncio.CancelledError,
+            RuntimeError,
+        ):
+            future.cancel()
+            return None
+        except BaseException:
+            if self._shutdown_requested:
+                future.cancel()
+                return None
+            raise
 
     def _log(self, message: str) -> None:
         """追加一行，保留最近若干行。steps 与 problems 都能看到。"""
@@ -447,13 +541,21 @@ class WebSyncApp(App[None]):
 
     @work(thread=True, exclusive=True, group="remote")
     def refresh_remote(self) -> None:
-        try:
-            entries = ops.list_remote(self.config, self.toolset, self.remote_path)
-        except WebSyncError as exc:
-            self.call_from_thread(self._log, exc.message)
-            for problem in exc.problems:
-                self.call_from_thread(self._log, f"  {problem}")
+        if self._shutdown_requested:
             return
+        token = CancelToken()
+        self._refresh_tokens.add(token)
+        try:
+            entries = ops.list_remote(
+                self.config, self.toolset, self.remote_path, cancel=token
+            )
+        except WebSyncError as exc:
+            self._call_ui(self._log, exc.message)
+            for problem in exc.problems:
+                self._call_ui(self._log, f"  {problem}")
+            return
+        finally:
+            self._refresh_tokens.discard(token)
         rows: list[Row] = []
         if self.remote_path != "/":
             rows.append(Row("..", remote.parent(self.remote_path), True))
@@ -467,18 +569,20 @@ class WebSyncApp(App[None]):
                     entry.mtime,
                 )
             )
-        self.call_from_thread(self._apply_remote, rows)
+        self._call_ui(self._apply_remote, rows)
 
     @work(thread=True, exclusive=True, group="local")
     def refresh_local(self) -> None:
+        if self._shutdown_requested:
+            return
         try:
             rows = self._read_local()
         except WebSyncError as exc:
-            self.call_from_thread(self._log, exc.message)
+            self._call_ui(self._log, exc.message)
             for problem in exc.problems:
-                self.call_from_thread(self._log, f"  {problem}")
+                self._call_ui(self._log, f"  {problem}")
             return
-        self.call_from_thread(self._apply_local, rows)
+        self._call_ui(self._apply_local, rows)
 
     def _read_local(self) -> list[Row]:
         base = self.local_path
@@ -669,12 +773,20 @@ class WebSyncApp(App[None]):
             self._log("正在中断……")
         else:
             self._log("当前没有传输任务")
+        for token in tuple(self._refresh_tokens):
+            token.cancel()
 
     def action_quit(self) -> None:
-        """传输中退出要先把子进程杀掉，否则 kuake 会变成孤儿进程继续上传。"""
-        if self.busy:
-            self.cancel_token.cancel()
-        self.exit()
+        """退出前中止所有活跃子进程组，避免刷新或传输留下孤儿进程。"""
+        self._begin_closing()
+        terminate_active_commands()
+        if not self._exit:
+            self.exit()
+
+    def on_unmount(self) -> None:
+        unregister_abort_listener(self._abort_listener)
+        self._begin_closing()
+        terminate_active_commands()
 
     def action_help(self) -> None:
         self.push_screen(HelpScreen(self.config))
@@ -703,11 +815,21 @@ class WebSyncApp(App[None]):
             free_bytes: int | None = ops.staging_free()
         except OSError:
             free_bytes = None
+        if self.config.provider == "gdrive":
+            archive_state = "开启" if self.config.gdrive.archive_dirs else "关闭"
+            note = (
+                f"上传通道：Google Drive（rclone，remote {self.config.gdrive.remote}，"
+                f"配置 {self.config.gdrive.rclone_config}）；"
+                f"目录上传归档模式：{archive_state}。"
+            )
+        else:
+            note = "上传通道：夸克网盘（kuake 上传，goquark 下载）。"
         screen = UploadConfirmScreen(
             source=source,
             remote_dir=remote_dir,
             free_bytes=free_bytes,
             preview_name=snapshot_name(make_prefix(), source.name),
+            provider_note=note,
         )
         self.push_screen(
             screen,
@@ -727,6 +849,18 @@ class WebSyncApp(App[None]):
 
     # ---------------- worker ----------------
 
+    def _next_upload_prefix(self) -> str:
+        """同一秒内连传两份也要拿到不同的时间戳前缀。
+
+        远端同名会被直接拒绝；TUI 自动生成前缀时必须保证唯一。
+        """
+        while True:
+            stamp = make_prefix()
+            if stamp != self._last_auto_prefix:
+                self._last_auto_prefix = stamp
+                return stamp
+            time.sleep(0.05)
+
     def _set_busy(self, busy: bool) -> None:
         self.busy = busy
         if not busy:
@@ -734,10 +868,7 @@ class WebSyncApp(App[None]):
 
     def _finish_worker(self) -> None:
         """线程结束一定复位，否则一次 OSError 会把界面钉在 busy。"""
-        try:
-            self.call_from_thread(self._set_busy, False)
-        except RuntimeError:
-            return
+        self._call_ui(self._set_busy, False)
 
     @staticmethod
     def task_key(name: str, token: str) -> str:
@@ -771,13 +902,16 @@ class WebSyncApp(App[None]):
 
     @work(thread=True, exclusive=True, group="transfer")
     def run_upload(self, source: Path, remote_dir: str | None = None) -> None:
+        if self._shutdown_requested:
+            return
         target_dir = remote_dir or self.remote_path
-        self.call_from_thread(self._set_busy, True)
-        self.call_from_thread(self._clear_task_rows)
+        prefix = self._next_upload_prefix()
+        self._call_ui(self._set_busy, True)
+        self._call_ui(self._clear_task_rows)
         self.cancel_token = CancelToken()
         token = self.cancel_token
         key = self.task_key(source.name, uuid.uuid4().hex[:8])
-        self.call_from_thread(self._add_task_row, key, source.name)
+        self._call_ui(self._add_task_row, key, source.name)
         try:
             if source.is_dir():
                 outcomes = ops.push_tree(
@@ -785,35 +919,42 @@ class WebSyncApp(App[None]):
                     self.toolset,
                     source,
                     target_dir,
-                    prefix=make_prefix(),
-                    on_progress=lambda progress: self.call_from_thread(
+                    prefix=prefix,
+                    on_progress=lambda progress: self._call_ui(
                         self._on_progress, key, progress
                     ),
-                    on_step=lambda message: self.call_from_thread(self._log, message),
+                    on_step=lambda message: self._call_ui(self._log, message),
                     cancel=token,
                 )
-                self.call_from_thread(
-                    self._log, f"{source.name} 完成：{len(outcomes)} 个文件"
-                )
+                if len(outcomes) == 1 and outcomes[0].archived:
+                    self._call_ui(
+                        self._log,
+                        f"{source.name} 完成：已归档为 {outcomes[0].name}"
+                        f"（{human_size(outcomes[0].size)}）",
+                    )
+                else:
+                    self._call_ui(
+                        self._log, f"{source.name} 完成：{len(outcomes)} 个文件"
+                    )
             else:
                 outcome = ops.push(
                     self.config,
                     self.toolset,
                     source,
                     target_dir,
-                    prefix=make_prefix(),
-                    on_progress=lambda progress: self.call_from_thread(
+                    prefix=prefix,
+                    on_progress=lambda progress: self._call_ui(
                         self._on_progress, key, progress
                     ),
-                    on_step=lambda message: self.call_from_thread(self._log, message),
+                    on_step=lambda message: self._call_ui(self._log, message),
                     cancel=token,
                 )
-                self.call_from_thread(
+                self._call_ui(
                     self._log,
                     f"{outcome.name} 完成：{human_size(outcome.size)}，"
                     f"sha256 {outcome.sha256[:12]}…",
                 )
-            self.call_from_thread(
+            self._call_ui(
                 self._remember_transfer,
                 history.KIND_UPLOAD,
                 str(source),
@@ -821,14 +962,14 @@ class WebSyncApp(App[None]):
                 source.name,
             )
         except Cancelled:
-            self.call_from_thread(self._log, f"{source.name} 已中断")
+            self._call_ui(self._log, f"{source.name} 已中断")
         except WebSyncError as exc:
-            self.call_from_thread(self._log, f"{source.name} 失败：{exc.message}")
+            self._call_ui(self._log, f"{source.name} 失败：{exc.message}")
             for problem in exc.problems:
-                self.call_from_thread(self._log, f"  {problem}")
+                self._call_ui(self._log, f"  {problem}")
         finally:
             self._finish_worker()
-        self.call_from_thread(self.refresh_remote)
+        self._call_ui(self.refresh_remote)
 
     @work(thread=True, exclusive=True, group="transfer")
     def run_download(
@@ -837,13 +978,15 @@ class WebSyncApp(App[None]):
         remote_dir: str,
         local_dir: Path | None = None,
     ) -> None:
+        if self._shutdown_requested:
+            return
         target_dir = local_dir or self.local_path
-        self.call_from_thread(self._set_busy, True)
-        self.call_from_thread(self._clear_task_rows)
+        self._call_ui(self._set_busy, True)
+        self._call_ui(self._clear_task_rows)
         self.cancel_token = CancelToken()
         token = self.cancel_token
         key = self.task_key(entry.name, uuid.uuid4().hex[:8])
-        self.call_from_thread(self._add_task_row, key, entry.name)
+        self._call_ui(self._add_task_row, key, entry.name)
         try:
             if entry.is_dir:
                 outcomes = ops.pull_tree(
@@ -852,13 +995,13 @@ class WebSyncApp(App[None]):
                     entry,
                     target_dir,
                     remote_dir,
-                    on_progress=lambda progress: self.call_from_thread(
+                    on_progress=lambda progress: self._call_ui(
                         self._on_progress, key, progress
                     ),
-                    on_step=lambda message: self.call_from_thread(self._log, message),
+                    on_step=lambda message: self._call_ui(self._log, message),
                     cancel=token,
                 )
-                self.call_from_thread(
+                self._call_ui(
                     self._log,
                     f"{entry.name} 完成：{len(outcomes)} 个文件 → {target_dir / entry.name}",
                 )
@@ -869,17 +1012,24 @@ class WebSyncApp(App[None]):
                     entry,
                     target_dir,
                     remote_dir,
-                    on_progress=lambda progress: self.call_from_thread(
+                    on_progress=lambda progress: self._call_ui(
                         self._on_progress, key, progress
                     ),
-                    on_step=lambda message: self.call_from_thread(self._log, message),
+                    on_step=lambda message: self._call_ui(self._log, message),
                     cancel=token,
                 )
                 suffix = "sha256 已校验" if outcome.sha256_verified else "只核对了字节数"
-                self.call_from_thread(
-                    self._log, f"完成：{outcome.path}（{human_size(outcome.size)}，{suffix}）"
-                )
-            self.call_from_thread(
+                if outcome.extracted:
+                    self._call_ui(
+                        self._log,
+                        f"完成：已解包 {entry.name} → {outcome.path}"
+                        f"（{human_size(outcome.size)}，{suffix}）",
+                    )
+                else:
+                    self._call_ui(
+                        self._log, f"完成：{outcome.path}（{human_size(outcome.size)}，{suffix}）"
+                    )
+            self._call_ui(
                 self._remember_transfer,
                 history.KIND_DOWNLOAD,
                 str(target_dir),
@@ -887,26 +1037,28 @@ class WebSyncApp(App[None]):
                 entry.name,
             )
         except Cancelled:
-            self.call_from_thread(self._log, f"{entry.name} 已中断")
+            self._call_ui(self._log, f"{entry.name} 已中断")
         except WebSyncError as exc:
-            self.call_from_thread(self._log, f"{entry.name} 失败：{exc.message}")
+            self._call_ui(self._log, f"{entry.name} 失败：{exc.message}")
             for problem in exc.problems:
-                self.call_from_thread(self._log, f"  {problem}")
+                self._call_ui(self._log, f"  {problem}")
         finally:
             self._finish_worker()
-        self.call_from_thread(self.refresh_local)
+        self._call_ui(self.refresh_local)
 
     # ---------------- 磁盘条 ----------------
 
     @work(thread=True, exclusive=True, group="disks")
     def _refresh_disks(self) -> None:
         """磁盘枚举可能卡在失效的网络挂载上，所以走线程，不占主线程。"""
+        if self._shutdown_requested:
+            return
         try:
             rows = disks.collect()
         except Exception as exc:  # noqa: BLE001 - 取不到就显示原因，不下沉成静默
-            self.call_from_thread(self._apply_disks, [], str(exc))
+            self._call_ui(self._apply_disks, [], str(exc))
             return
-        self.call_from_thread(self._apply_disks, rows, "")
+        self._call_ui(self._apply_disks, rows, "")
 
     def _apply_disks(self, rows: list[disks.DiskUsage], error: str) -> None:
         if error:

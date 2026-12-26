@@ -10,6 +10,8 @@ import pytest
 
 from websync import disks
 
+pytestmark = [pytest.mark.fast]
+
 
 def _part(device: str, mountpoint: str, fstype: str) -> SimpleNamespace:
     return SimpleNamespace(device=device, mountpoint=mountpoint, fstype=fstype)

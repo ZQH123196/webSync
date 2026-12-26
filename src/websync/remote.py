@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 
-from .errors import KIND_TRANSFER, WebSyncError
+from .errors import KIND_TRANSFER, KIND_VERIFY, WebSyncError
 from .naming import SHA256_SUFFIX
 from .tools import Tool
 from .transfer import CancelToken, run_command
@@ -39,8 +39,15 @@ def _entries_from_payload(payload: object) -> list[RemoteEntry]:
         return _entries_from_payload(payload["list"])
     if "data" in payload:
         return _entries_from_payload(payload["data"])
-    name = payload.get("file_name") or payload.get("name")
-    if not isinstance(name, str) or not name:
+    if "file_name" in payload or "name" in payload:
+        raw_name = payload.get("file_name") if "file_name" in payload else payload.get("name")
+        if not isinstance(raw_name, str):
+            return []
+        try:
+            name = validate_entry_name(raw_name)
+        except ValueError:
+            return []
+    else:
         return []
     size = payload.get("size")
     mtime = payload.get("mtime")
@@ -60,26 +67,35 @@ def parse_listing(stdout: str) -> list[RemoteEntry]:
     if not text:
         return []
 
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if len(lines) == 1:
+        try:
+            payload = json.loads(lines[0])
+        except json.JSONDecodeError as exc:
+            raise WebSyncError(
+                KIND_VERIFY,
+                "无法解析远端目录列表",
+                problems=[str(exc), text[:200]],
+            ) from exc
+        return _entries_from_payload(payload)
+
     entries: list[RemoteEntry] = []
     parsed_all = True
-    for line in text.splitlines():
-        line = line.strip()
-        if not line:
-            continue
+    for line in lines:
         try:
             payload = json.loads(line)
         except json.JSONDecodeError:
             parsed_all = False
             break
         entries.extend(_entries_from_payload(payload))
-    if parsed_all and entries:
+    if parsed_all:
         return entries
 
     try:
         payload = json.loads(text)
     except json.JSONDecodeError as exc:
         raise WebSyncError(
-            KIND_TRANSFER,
+            KIND_VERIFY,
             "无法解析远端目录列表",
             problems=[str(exc), text[:200]],
         ) from exc
@@ -112,13 +128,17 @@ def list_dir(
     return parse_listing(result.stdout)
 
 
-def sorted_entries(entries: list[RemoteEntry]) -> list[RemoteEntry]:
+def sorted_entries(
+    entries: list[RemoteEntry], *, include_sidecars: bool = False
+) -> list[RemoteEntry]:
     """给界面用的顺序：目录在前，文件在后。
 
     目录按名字升序，文件按时间倒序（最新在最上面）。
-    ``.sha256`` 是本工具自己的校验旁文件，不展示给用户。
+    ``.sha256`` 是本工具自己的校验旁文件，默认不展示给用户；
+    校验与 stat 流程显式传入 ``include_sidecars=True``。
     """
-    entries = [item for item in entries if not item.name.endswith(SHA256_SUFFIX)]
+    if not include_sidecars:
+        entries = [item for item in entries if not item.name.endswith(SHA256_SUFFIX)]
     directories = sorted((item for item in entries if item.is_dir), key=lambda item: item.name)
     files = sorted(
         (item for item in entries if not item.is_dir),
@@ -133,6 +153,46 @@ def find(entries: list[RemoteEntry], name: str) -> RemoteEntry | None:
         if item.name == name:
             return item
     return None
+
+
+PATH_SEPARATOR_CHARS = set("/\\")
+DELETE_WILDCARD_CHARS = set("*?[]")
+
+
+def validate_entry_name(name: str) -> str:
+    """路径安全校验：条目名只代表当前目录下的一个直接子项。
+
+    只拒绝空名、``.``、``..``、路径分隔符与控制字符；
+    ``* ? [ ]`` 等普通文件名字符允许通过。用于列表、上传、下载、
+    递归与建目录，以及 ``stat``/``download`` 等查询类 CLI 参数。
+    """
+    if not isinstance(name, str) or not name or name in (".", ".."):
+        raise ValueError(f"远端名称不合法：{name!r}")
+    if any(char in PATH_SEPARATOR_CHARS for char in name):
+        raise ValueError(f"远端名称不能包含路径分隔符：{name!r}")
+    if any(ord(char) < 32 or ord(char) == 127 for char in name):
+        raise ValueError(f"远端名称包含控制字符：{name!r}")
+    return name
+
+
+def validate_delete_name(name: str) -> str:
+    """删除类 CLI 输入防护：在路径安全基础上额外拒绝通配符。"""
+    validate_entry_name(name)
+    if any(char in DELETE_WILDCARD_CHARS for char in name):
+        raise ValueError(f"远端删除目标不能包含通配符：{name!r}")
+    return name
+
+
+def checked_entry_name(name: str, *, source: str) -> str:
+    """校验来自远端目录列表的条目名；非法数据归为校验失败。"""
+    try:
+        return validate_entry_name(name)
+    except ValueError as exc:
+        raise WebSyncError(
+            KIND_VERIFY,
+            f"{source}包含非法名称：{name!r}",
+            problems=[str(exc)],
+        ) from exc
 
 
 def join(remote_dir: str, name: str) -> str:

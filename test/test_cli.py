@@ -6,11 +6,14 @@ import json
 import shutil
 from pathlib import Path
 
+import pytest
 from typer.testing import CliRunner
 
 from websync.cli import app
 
 from .conftest import Sandbox
+
+pytestmark = [pytest.mark.fast]
 
 RUNNER = CliRunner()
 

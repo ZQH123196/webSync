@@ -1,7 +1,7 @@
 [project]
 name = "websync"
 version = "0.1.0"
-description = "夸克网盘中转：在多台机器之间同步 trans-app 的 SQLite 库快照。"
+description = "云端中转：夸克网盘与 Google Drive(rclone) 之间同步 SQLite 库快照。"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
@@ -30,3 +30,8 @@ build-backend = "uv_build"
 [tool.pytest.ini_options]
 testpaths = ["test"]
 python_files = ["test_*.py"]
+markers = [
+    "fast: 快速测试（非 UI、单条目标上限 3s）",
+    "slow: 慢测试（当前仅 Textual UI 测试，与 ui 同时标记，耗时较长）",
+    "ui: 启动 Textual 界面的 UI 测试",
+]

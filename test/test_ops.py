@@ -12,6 +12,8 @@ from websync.errors import KIND_CONFIG, KIND_TRANSFER, KIND_VERIFY, WebSyncError
 
 from .conftest import Sandbox
 
+pytestmark = [pytest.mark.fast]
+
 PREFIX = "20260101000000"
 MAIN = f"{PREFIX}-system.db"
 
@@ -71,6 +73,23 @@ def test_push_cleans_staging_after_success(config, sandbox: Sandbox) -> None:
 
     leftovers = list(ops.staging_dir().glob("*")) if ops.staging_dir().is_dir() else []
 
+    assert leftovers == []
+
+
+def test_push_cleans_staged_part_after_interrupt(
+    config, sandbox: Sandbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def interrupted_export(sqlite3_bin, source, destination, cancel=None):
+        destination.with_name(destination.name + ".part").write_bytes(b"partial")
+        destination.write_bytes(b"partial staging")
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(ops.export, "export_snapshot", interrupted_export)
+
+    with pytest.raises(KeyboardInterrupt):
+        _push(config)
+
+    leftovers = list(ops.staging_dir().glob("*")) if ops.staging_dir().is_dir() else []
     assert leftovers == []
 
 
@@ -390,3 +409,102 @@ def test_push_logs_plain_upload_for_other_files(config, sandbox: Sandbox) -> Non
     )
 
     assert any("不做快照" in line for line in steps)
+
+
+def test_push_rejects_empty_prefix_as_config_error(config, sandbox: Sandbox) -> None:
+    with pytest.raises(WebSyncError) as caught:
+        ops.push(
+            config,
+            _toolset(config),
+            config.db_dir / "system.db",
+            prefix="",
+            verify_attempts=1,
+            verify_delay=0,
+        )
+
+    assert caught.value.kind == KIND_CONFIG
+
+
+def test_push_tree_rejects_empty_prefix_as_config_error(config, sandbox: Sandbox) -> None:
+    folder = sandbox.db_dir / "目录"
+    folder.mkdir()
+    (folder / "a.txt").write_text("A", encoding="utf-8")
+
+    with pytest.raises(WebSyncError) as caught:
+        ops.push_tree(
+            config,
+            _toolset(config),
+            folder,
+            prefix="",
+            verify_attempts=1,
+            verify_delay=0,
+        )
+
+    assert caught.value.kind == KIND_CONFIG
+
+
+def test_delete_remote_directory_requires_recursive_as_config_error(
+    config, sandbox: Sandbox
+) -> None:
+    folder = sandbox.remote / "旧目录"
+    folder.mkdir()
+    (folder / "a.txt").write_text("A", encoding="utf-8")
+
+    with pytest.raises(WebSyncError) as caught:
+        ops.delete_remote(config, _toolset(config), "旧目录")
+
+    assert caught.value.kind == KIND_CONFIG
+    assert folder.is_dir()
+
+
+@pytest.mark.parametrize("bad", ["../escape", "a/b", "a\\b", "bad\x01"])
+def test_quark_provider_rejects_unsafe_names_as_config_error(
+    config, sandbox: Sandbox, bad: str
+) -> None:
+    provider = ops.resolve_provider(config)
+    local = sandbox.db_dir / "system.db"
+    local_out = sandbox.root / "out" / "x.part"
+
+    with pytest.raises(WebSyncError) as caught:
+        provider.create_dir("/", bad)
+    assert caught.value.kind == KIND_CONFIG
+
+    with pytest.raises(WebSyncError) as caught:
+        provider.upload_file(local, "/", bad)
+    assert caught.value.kind == KIND_CONFIG
+
+    with pytest.raises(WebSyncError) as caught:
+        provider.download_file("/", bad, local_out)
+    assert caught.value.kind == KIND_CONFIG
+
+
+@pytest.mark.parametrize("name", ["a[1].txt", "x*y?.txt"])
+def test_quark_wildcard_filename_list_upload_download_roundtrip(
+    config, sandbox: Sandbox, name: str
+) -> None:
+    ops.create_remote_dir(config, _toolset(config), "目录[1]", "/")
+    assert (sandbox.remote / "目录[1]").is_dir()
+    local = sandbox.db_dir / name
+    local.write_text("通配符内容", encoding="utf-8")
+
+    outcome = ops.push(
+        config,
+        _toolset(config),
+        local,
+        prefix=PREFIX,
+        verify_attempts=1,
+        verify_delay=0,
+    )
+    remote_name = f"{PREFIX}-{name}"
+
+    assert outcome.name == remote_name
+    assert (sandbox.remote / remote_name).read_text(encoding="utf-8") == "通配符内容"
+    assert (sandbox.remote / f"{remote_name}.sha256").is_file()
+    entries = ops.list_remote(config, _toolset(config))
+    assert remote_name in [entry.name for entry in entries]
+
+    inbox = sandbox.root / "inbox"
+    outcomes = ops.pull_named(config, _toolset(config), remote_name, inbox)
+
+    assert outcomes[0].sha256_verified is True
+    assert outcomes[0].path.read_text(encoding="utf-8") == "通配符内容"

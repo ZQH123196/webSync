@@ -15,17 +15,20 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
+from .errors import KIND_TOOL, WebSyncError
 from .paths import bin_dir
 
 KUAKE = "kuake"
 GOQUARK = "goquark"
 SQLITE3 = "sqlite3"
+RCLONE = "rclone"
 
 # 每个工具的候选文件名。含 * 的按 glob 匹配，同分时取版本号最高者。
 CANDIDATES: dict[str, tuple[str, ...]] = {
     KUAKE: (KUAKE, "kuake-v*"),
     GOQUARK: (GOQUARK, "goquark-*", "goquark-v*"),
     SQLITE3: (SQLITE3,),
+    RCLONE: (RCLONE, "rclone-v*", "rclone_*"),
 }
 
 _VERSION_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)")
@@ -35,6 +38,32 @@ _VERSION_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)")
 class Tool:
     name: str
     path: Path
+
+
+@dataclass(frozen=True)
+class Toolset:
+    kuake: Tool | None
+    goquark: Tool | None
+    sqlite3: Tool | None
+    rclone: Tool | None = None
+
+    def require(self, name: str) -> Tool:
+        tool = {
+            KUAKE: self.kuake,
+            GOQUARK: self.goquark,
+            SQLITE3: self.sqlite3,
+            RCLONE: self.rclone,
+        }[name]
+        if tool is None:
+            raise WebSyncError(
+                KIND_TOOL,
+                f"找不到 {name}",
+                problems=[
+                    "先安装该工具，或在配置里写绝对路径",
+                    "安装脚本见 docs/research/quark-relay/install-tools.sh",
+                ],
+            )
+        return tool
 
 
 def search_dirs() -> list[Path]:
@@ -73,7 +102,12 @@ def resolve(name: str, explicit: str = "") -> Path | None:
     if explicit:
         candidate = Path(explicit).expanduser()
         if candidate.parent == Path("."):
-            # 只写了名字，例如配置里的默认值 "sqlite3"
+            # 只写了名字，例如配置里的默认值 "sqlite3" 或 "rclone"。
+            # 先按统一探测目录查找，找不到再交给 PATH。
+            for directory in search_dirs():
+                located = directory / explicit
+                if _executable(located):
+                    return located
             located = shutil.which(explicit)
             return Path(located) if located else None
         return candidate if _executable(candidate) else None

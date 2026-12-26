@@ -2,11 +2,25 @@
 
 from __future__ import annotations
 
+import os
+import signal
+import subprocess
 import sys
+import time
+from pathlib import Path
 
 import pytest
 
-from websync.transfer import Progress, parse_progress, run_command
+from websync.errors import KIND_TRANSFER, Cancelled, WebSyncError
+from websync.transfer import (
+    TRANSFER_TIMEOUT,
+    CancelToken,
+    Progress,
+    parse_progress,
+    run_command,
+)
+
+pytestmark = [pytest.mark.fast]
 
 
 @pytest.mark.parametrize(
@@ -99,3 +113,175 @@ def test_run_command_reports_missing_binary_as_websync_error() -> None:
 
     with pytest.raises(WebSyncError):
         run_command(["/nonexistent/binary-xyz"])
+
+
+def test_run_command_timeout_kills_hung_process_promptly() -> None:
+    script = (
+        "import sys, time;"
+        "sys.stdout.write('started'); sys.stdout.flush();"
+        "sys.stderr.write('err'); sys.stderr.flush();"
+        "time.sleep(10)"
+    )
+    started = time.monotonic()
+
+    with pytest.raises(WebSyncError) as caught:
+        run_command([sys.executable, "-c", script], timeout=0.2)
+
+    elapsed = time.monotonic() - started
+    assert caught.value.kind == KIND_TRANSFER
+    assert caught.value.code == TRANSFER_TIMEOUT
+    assert elapsed < 2.0
+
+
+def test_run_command_timeout_kills_grandchild_holding_pipes() -> None:
+    script = (
+        "import subprocess, sys, time;"
+        "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(20)']);"
+        "sys.stdout.write('parent'); sys.stdout.flush();"
+        "sys.stderr.write('parent-err'); sys.stderr.flush();"
+        "time.sleep(20)"
+    )
+    started = time.monotonic()
+
+    with pytest.raises(WebSyncError) as caught:
+        run_command([sys.executable, "-c", script], timeout=0.2)
+
+    elapsed = time.monotonic() - started
+    assert caught.value.kind == KIND_TRANSFER
+    assert caught.value.code == TRANSFER_TIMEOUT
+    assert elapsed < 2.0
+
+
+def _process_alive(pid: int) -> bool:
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return False
+    except OSError:
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            return False
+        return True
+    state = stat.rsplit(")", 1)[1].split()[0]
+    return state != "Z"
+
+
+def _wait_processes_gone(pids: list[int], *, timeout: float = 1.5) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not any(_process_alive(pid) for pid in pids):
+            return
+        time.sleep(0.02)
+    assert not any(_process_alive(pid) for pid in pids)
+
+
+def _force_kill_processes(pids: list[int]) -> None:
+    for pid in pids:
+        if not _process_alive(pid):
+            continue
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except OSError:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+
+
+def test_run_command_sigint_kills_process_group_and_logs_actual_exit(
+    tmp_path: Path,
+) -> None:
+    pid_file = tmp_path / "pids.txt"
+    child_script = tmp_path / "child.py"
+    child_script.write_text(
+        "import os, subprocess, sys, time\n"
+        "from pathlib import Path\n"
+        "grandchild = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+        "Path(sys.argv[1]).write_text(\n"
+        "    f'{os.getpid()}\\n{grandchild.pid}\\n', encoding='utf-8'\n"
+        ")\n"
+        "print('child-started', flush=True)\n"
+        "time.sleep(30)\n",
+        encoding="utf-8",
+    )
+    parent_script = tmp_path / "parent.py"
+    parent_script.write_text(
+        "import sys\n"
+        "from websync.transfer import run_command\n"
+        "try:\n"
+        "    run_command([sys.executable, sys.argv[1], sys.argv[2]], timeout=30)\n"
+        "except KeyboardInterrupt:\n"
+        "    print('interrupted', file=sys.stderr, flush=True)\n"
+        "    sys.exit(130)\n",
+        encoding="utf-8",
+    )
+    env = os.environ.copy()
+    env["XDG_CACHE_HOME"] = str(tmp_path / "cache")
+    env["WEBSYNC_HOME"] = str(tmp_path / "app")
+    parent = subprocess.Popen(
+        [sys.executable, str(parent_script), str(child_script), str(pid_file)],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+    pids: list[int] = []
+    try:
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if pid_file.is_file():
+                lines = pid_file.read_text(encoding="utf-8").splitlines()
+                if len(lines) == 2:
+                    pids = [int(line) for line in lines]
+                    break
+            assert parent.poll() is None, parent.communicate(timeout=1)
+            time.sleep(0.02)
+        assert len(pids) == 2
+        assert all(_process_alive(pid) for pid in pids)
+
+        started = time.monotonic()
+        os.killpg(parent.pid, signal.SIGINT)
+        _stdout, stderr = parent.communicate(timeout=2.5)
+        elapsed = time.monotonic() - started
+
+        assert parent.returncode == 130
+        assert b"interrupted" in stderr
+        assert elapsed < 2.0
+        _wait_processes_gone(pids)
+        log_text = (tmp_path / "cache/websync/logs/websync.log").read_text(
+            encoding="utf-8"
+        )
+        assert "END  " in log_text
+        assert "rc=-9" in log_text
+        assert "rc=-1" not in log_text
+    finally:
+        if parent.poll() is None:
+            os.killpg(parent.pid, signal.SIGKILL)
+            try:
+                parent.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                pass
+        _force_kill_processes(pids)
+
+
+def test_run_command_cancel_kills_grandchild_holding_pipes() -> None:
+    script = (
+        "import subprocess, sys, time;"
+        "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(20)']);"
+        "sys.stderr.write('progress 10.0%  1.00 MiB/s\\r'); sys.stderr.flush();"
+        "time.sleep(20)"
+    )
+    token = CancelToken()
+    started = time.monotonic()
+
+    with pytest.raises(Cancelled):
+        run_command(
+            [sys.executable, "-c", script],
+            timeout=5,
+            cancel=token,
+            on_progress=lambda _progress: token.cancel(),
+        )
+
+    elapsed = time.monotonic() - started
+    assert elapsed < 2.0

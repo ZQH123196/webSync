@@ -22,11 +22,20 @@ KIND_CANCELLED = "cancelled"
 class WebSyncError(Exception):
     """可预期的失败。调用方打印 ``message`` 后按 ``kind`` 退出。"""
 
-    def __init__(self, kind: str, message: str, *, problems: Sequence[str] = ()) -> None:
+    def __init__(
+        self,
+        kind: str,
+        message: str,
+        *,
+        problems: Sequence[str] = (),
+        code: str = "",
+    ) -> None:
         super().__init__(message)
         self.kind = kind
         self.message = message
         self.problems = tuple(problems)
+        # 稳定细分类别。与 kind 正交：kind 决定退出码，code 供程序判断原因。
+        self.code = code
 
     @property
     def exit_code(self) -> int:

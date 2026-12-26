@@ -8,6 +8,12 @@ bin/
 # 放项目里是为了整包复制即用，但不能进 git。
 config/goquark.json
 
+# rclone 配置与 OAuth token。含 token，等同密码，不入 git。
+# 只匹配本机敏感文件，不误伤 config.toml 与源码。
+config/*.conf
+config/*token*
+config/*secret*
+
 # Python
 __pycache__/
 .venv/

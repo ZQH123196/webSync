@@ -13,6 +13,8 @@ from websync.errors import WebSyncError
 
 from .conftest import make_database
 
+pytestmark = [pytest.mark.fast]
+
 
 @pytest.fixture
 def sqlite3_bin() -> Path:
@@ -45,6 +47,29 @@ def test_export_produces_readable_copy(tmp_path: Path, sqlite3_bin: Path) -> Non
 def test_export_refuses_missing_source(tmp_path: Path, sqlite3_bin: Path) -> None:
     with pytest.raises(WebSyncError):
         export.export_snapshot(sqlite3_bin, tmp_path / "absent.db", tmp_path / "out.db")
+
+
+def test_export_snapshot_cleans_part_after_interrupt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "source.db"
+    source.write_bytes(b"db")
+    destination = tmp_path / "out" / "snapshot.db"
+    part = destination.with_name(destination.name + ".part")
+
+    def interrupted_run_command(argv, *, cwd=None, **kwargs):  # noqa: ANN001, ANN202
+        assert cwd is not None
+        part_name = argv[-1].removeprefix(".backup ")
+        (Path(cwd) / part_name).write_bytes(b"partial")
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(export, "run_command", interrupted_run_command)
+
+    with pytest.raises(KeyboardInterrupt):
+        export.export_snapshot(Path("sqlite3"), source, destination)
+
+    assert not destination.exists()
+    assert not part.exists()
 
 
 def test_export_reports_unreadable_source(tmp_path: Path, sqlite3_bin: Path) -> None:

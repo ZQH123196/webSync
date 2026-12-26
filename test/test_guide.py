@@ -4,9 +4,13 @@ from __future__ import annotations
 
 from dataclasses import replace
 
+import pytest
+
 from websync.guide import build_help_text
 
 from .conftest import Sandbox
+
+pytestmark = [pytest.mark.fast]
 
 
 def test_help_text_uses_configured_paths(config, sandbox: Sandbox) -> None:

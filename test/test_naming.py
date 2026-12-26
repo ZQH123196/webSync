@@ -8,6 +8,8 @@ import pytest
 
 from websync import naming
 
+pytestmark = [pytest.mark.fast]
+
 
 def test_prefix_uses_beijing_time_regardless_of_local_zone() -> None:
     moment = datetime.fromisoformat("2026-10-29T02:30:00+00:00")

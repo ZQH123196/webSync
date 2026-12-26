@@ -75,6 +75,22 @@ def do_list(remote_path: str) -> int:
     return 0
 
 
+def do_delete(remote_path: str) -> int:
+    if os.environ.get("FAKE_KUAKE_FAIL_DELETE"):
+        print("delete failed: 网络错误", file=sys.stderr)
+        return 1
+    target = resolve(remote_path)
+    if target.is_dir():
+        shutil.rmtree(target)
+    elif target.is_file():
+        target.unlink()
+    else:
+        print(json.dumps({"success": False, "code": "NOT_FOUND", "message": "不存在"}))
+        return 1
+    print(json.dumps({"success": True, "code": "OK", "data": {"deleted": remote_path}}))
+    return 0
+
+
 def do_create(name: str, parent: str) -> int:
     if os.environ.get("FAKE_KUAKE_FAIL_CREATE"):
         print("create failed: 网络错误", file=sys.stderr)
@@ -134,6 +150,11 @@ def main(argv: list[str]) -> int:
             print("usage: kuake upload <local> <remote>", file=sys.stderr)
             return 2
         return do_upload(argv[1], argv[2])
+    if command == "delete":
+        if len(argv) < 2:
+            print("usage: kuake delete <remote>", file=sys.stderr)
+            return 2
+        return do_delete(argv[1])
     if command == "version":
         print("kuake v1.5.0")
         return 0

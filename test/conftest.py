@@ -89,7 +89,7 @@ def make_database(path: Path, rows: int = 200) -> Path:
 def sandbox(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Sandbox:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    for name in ("kuake", "goquark"):
+    for name in ("kuake", "goquark", "rclone"):
         target = bin_dir / name
         shutil.copyfile(FAKES / f"{name}.py", target)
         target.chmod(0o755)
@@ -112,6 +112,7 @@ def sandbox(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Sandbox:
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
     monkeypatch.setenv("FAKE_KUAKE_ROOT", str(remote))
     monkeypatch.setenv("FAKE_GOQUARK_ROOT", str(remote))
+    monkeypatch.setenv("FAKE_RCLONE_ROOT", str(remote))
     project = tmp_path / "app"
     project.mkdir()
     monkeypatch.setenv("WEBSYNC_HOME", str(project))
@@ -119,6 +120,20 @@ def sandbox(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Sandbox:
     monkeypatch.delenv("KUAKE_COOKIE", raising=False)
     monkeypatch.delenv("KUAKE_PUS", raising=False)
     monkeypatch.delenv("KUAKE_PUUS", raising=False)
+    for key in (
+        "FAKE_RCLONE_REMOTES",
+        "FAKE_RCLONE_VERSION",
+        "FAKE_RCLONE_ERROR",
+        "FAKE_RCLONE_EXIT",
+        "FAKE_RCLONE_LEAK_CONFIG",
+        "FAKE_RCLONE_LEAK_TOKEN",
+        "FAKE_RCLONE_TRUNCATE_UPLOAD",
+        "FAKE_RCLONE_TRUNCATE_DOWNLOAD",
+        "FAKE_RCLONE_ENV_DUMP",
+        "FAKE_RCLONE_HANG",
+        "FAKE_RCLONE_HANG_COMMAND",
+    ):
+        monkeypatch.delenv(key, raising=False)
     return Sandbox(root=tmp_path, remote=remote, db_dir=db_dir, home=home)
 
 

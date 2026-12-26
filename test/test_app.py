@@ -8,12 +8,15 @@ from __future__ import annotations
 
 import asyncio
 
+import pytest
 from textual.widgets import DataTable, Static
 
 from websync import disks, remote
 from websync.app import UploadConfirmScreen, WebSyncApp
 
 from .conftest import Sandbox
+
+pytestmark = [pytest.mark.ui, pytest.mark.slow]
 
 
 def _row_index(app: WebSyncApp, table: str, name: str) -> int:

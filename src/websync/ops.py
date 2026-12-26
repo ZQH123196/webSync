@@ -1,14 +1,13 @@
-"""业务流程：体检、推库、拉库。
+"""业务流程：体检、推库、拉库、查询与删除。
 
 TUI 与 CLI 都只调本模块。渲染层不碰子进程、不碰文件。
+业务层按配置的 Provider 分派到 :mod:`websync.providers`，
 所有外部命令都经 :mod:`websync.transfer`，命令日志因此只有一处。
 """
 
 from __future__ import annotations
 
 import hashlib
-import json
-import os
 import shutil
 import time
 import uuid
@@ -16,24 +15,64 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import archive as archive_module
 from . import export, remote, tools
 from .config import Config
 from .errors import (
     KIND_CONFIG,
-    KIND_TOOL,
     KIND_TRANSFER,
     KIND_VERIFY,
     Cancelled,
     WebSyncError,
 )
 from .naming import SHA256_SUFFIX, human_size, make_prefix, snapshot_name
-from .paths import cache_root, goquark_run_dir, staging_dir
-from .tools import GOQUARK, KUAKE, SQLITE3, Tool
-from .transfer import CancelToken, Progress, run_command
+from .paths import cache_root, staging_dir
+from .providers import (
+    SCOPE_ALL,
+    SCOPE_PULL,
+    SCOPE_PUSH,
+    Check,
+    RemoteProvider,
+    build_provider,
+)
+from .providers.quark import (
+    goquark_cookies,  # noqa: F401 - 兼容入口，历史调用方从 ops 取
+    goquark_env,  # noqa: F401
+    kuake_credential_source,  # noqa: F401
+    kuake_env,  # noqa: F401
+    parse_kuake_envelope,  # noqa: F401
+    require_upload_ok,  # noqa: F401
+)
+from .tools import GOQUARK, KUAKE, RCLONE, SQLITE3, Toolset
+from .transfer import CancelToken, Progress
 
-SCOPE_ALL = "all"
-SCOPE_PUSH = "push"
-SCOPE_PULL = "pull"
+__all__ = [
+    "PROGRESS_CALLBACK",
+    "STEP_CALLBACK",
+    "PullOutcome",
+    "PushOutcome",
+    "create_remote_dir",
+    "delete_remote",
+    "doctor",
+    "goquark_cookies",
+    "goquark_env",
+    "kuake_credential_source",
+    "kuake_env",
+    "list_remote",
+    "parse_kuake_envelope",
+    "pull",
+    "pull_named",
+    "pull_tree",
+    "push",
+    "push_tree",
+    "remote_join",
+    "require_upload_ok",
+    "resolve_provider",
+    "resolve_tools",
+    "sha256_of",
+    "stat_remote",
+    "staging_free",
+]
 
 PROGRESS_CALLBACK = Callable[[Progress], None] | None
 STEP_CALLBACK = Callable[[str], None] | None
@@ -45,38 +84,11 @@ VERIFY_MAX_DELAY = 16.0
 
 
 @dataclass(frozen=True)
-class Check:
-    name: str
-    ok: bool
-    detail: str
-    scope: str = SCOPE_ALL
-
-
-@dataclass(frozen=True)
-class Toolset:
-    kuake: Tool | None
-    goquark: Tool | None
-    sqlite3: Tool | None
-
-    def require(self, name: str) -> Tool:
-        tool = {KUAKE: self.kuake, GOQUARK: self.goquark, SQLITE3: self.sqlite3}[name]
-        if tool is None:
-            raise WebSyncError(
-                KIND_TOOL,
-                f"找不到 {name}",
-                problems=[
-                    "先安装该工具，或在配置的 [tools] 里写绝对路径",
-                    "安装脚本见 docs/research/quark-relay/install-tools.sh",
-                ],
-            )
-        return tool
-
-
-@dataclass(frozen=True)
 class PushOutcome:
     name: str
     size: int
     sha256: str
+    archived: bool = False
 
 
 @dataclass(frozen=True)
@@ -85,6 +97,7 @@ class PullOutcome:
     path: Path
     size: int
     sha256_verified: bool
+    extracted: bool = False
 
 
 def resolve_tools(config: Config) -> Toolset:
@@ -92,116 +105,16 @@ def resolve_tools(config: Config) -> Toolset:
         kuake=tools.detect(KUAKE, config.kuake_bin),
         goquark=tools.detect(GOQUARK, config.goquark_bin),
         sqlite3=tools.detect(SQLITE3, config.sqlite3_bin),
+        rclone=tools.detect(RCLONE, config.gdrive.rclone_bin),
     )
+
+
+def resolve_provider(config: Config, toolset: Toolset | None = None) -> RemoteProvider:
+    return build_provider(config, toolset or resolve_tools(config))
 
 
 def remote_join(remote_dir: str, name: str) -> str:
     return f"{remote_dir.rstrip('/')}/{name}"
-
-
-# ---------------------------------------------------------------- 凭证
-
-
-def goquark_cookies(config: Config) -> dict[str, str]:
-    """从 goquark 的登录态里取同一对 cookie。形状不对就当没有。"""
-    path = config.goquark_config
-    if not path.is_file():
-        return {}
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}
-    if not isinstance(payload, dict):
-        return {}
-    session = payload.get("session")
-    if not isinstance(session, dict):
-        return {}
-    cookies = session.get("cookies")
-    if not isinstance(cookies, dict):
-        return {}
-    picked = {
-        key: cookies[key]
-        for key in ("__pus", "__puus")
-        if isinstance(cookies.get(key), str) and cookies[key]
-    }
-    return picked if len(picked) == 2 else {}
-
-
-def kuake_credential_source(config: Config) -> str:
-    """凭证从哪来。doctor 显示用，也用于判断够不够。"""
-    if os.environ.get("KUAKE_COOKIE"):
-        return "环境变量 KUAKE_COOKIE"
-    if os.environ.get("KUAKE_PUS") and os.environ.get("KUAKE_PUUS"):
-        return "环境变量 KUAKE_PUS/KUAKE_PUUS"
-    if goquark_cookies(config):
-        return f"复用 {config.goquark_config}"
-    return ""
-
-
-def kuake_env(config: Config) -> dict[str, str]:
-    """kuake 的凭证。
-
-    已有环境变量优先，否则复用 goquark 的同一对 cookie。
-    ``KUAKE_LOAD_DOTENV=0`` 关掉 kuake 自动加载当前目录 ``.env``：
-    否则同一条命令在不同目录会用不同凭证。
-
-    一份凭证都没有时直接报错。kuake 自己只回 ``INIT_ERROR``，
-    那句话让人以为是环境变量没导出，实际是登录态没跟着项目走。
-    """
-    env = dict(os.environ)
-    env["KUAKE_LOAD_DOTENV"] = "0"
-    if env.get("KUAKE_COOKIE") or (env.get("KUAKE_PUS") and env.get("KUAKE_PUUS")):
-        return env
-    cookies = goquark_cookies(config)
-    if not cookies:
-        raise WebSyncError(
-            KIND_CONFIG,
-            "kuake 没有凭证",
-            problems=[
-                f"WebSync 复用 goquark 的登录态，缺 {config.goquark_config}",
-                "登录态在用户主目录，不在项目里，换机器要单独拷这个文件",
-                "或者设环境变量 KUAKE_PUS 与 KUAKE_PUUS",
-            ],
-        )
-    env["KUAKE_PUS"] = cookies["__pus"]
-    env["KUAKE_PUUS"] = cookies["__puus"]
-    return env
-
-
-def goquark_env(config: Config) -> dict[str, str]:
-    """goquark 要可写配置目录，否则写日志失败且退出码仍是 0。
-
-    复制出来的文件含 ``__pus``/``__puus``，等同密码，因此收紧到 0600，
-    目录 0700。
-    """
-    source = config.goquark_config
-    if not source.is_file():
-        raise WebSyncError(
-            KIND_TOOL,
-            "goquark 未登录",
-            problems=[f"缺少 {source}，先跑一次 goquark 登录"],
-        )
-    run_dir = goquark_run_dir()
-    try:
-        run_dir.mkdir(parents=True, exist_ok=True)
-        run_dir.chmod(0o700)
-        target = run_dir / "config.json"
-        shutil.copyfile(source, target)
-        target.chmod(0o600)
-    except OSError as exc:
-        raise WebSyncError(
-            KIND_TOOL,
-            f"goquark 运行目录不可用：{run_dir}",
-            problems=[str(exc), "可用 XDG_CACHE_HOME 指到可写位置"],
-        ) from exc
-    return {
-        **os.environ,
-        "GOQUARK_CONFIG": str(target),
-        "GOQUARK_DOWNLOAD_SERVICE": "off",
-    }
-
-
-# ---------------------------------------------------------------- 工具函数
 
 
 def sha256_of(path: Path) -> str:
@@ -212,6 +125,9 @@ def sha256_of(path: Path) -> str:
     return digest.hexdigest()
 
 
+# ---------------------------------------------------------------- 远端查询与操作
+
+
 def list_remote(
     config: Config,
     toolset: Toolset,
@@ -219,10 +135,9 @@ def list_remote(
     cancel: CancelToken | None = None,
 ) -> list[remote.RemoteEntry]:
     """读远端一个目录。目录在前，文件按时间倒序。"""
-    kuake = toolset.require(KUAKE)
+    provider = resolve_provider(config, toolset)
     target = remote_dir or config.remote_dir
-    entries = remote.list_dir(kuake, target, env=kuake_env(config), cancel=cancel)
-    return remote.sorted_entries(entries)
+    return provider.list_entries(target, cancel=cancel)
 
 
 def create_remote_dir(
@@ -232,79 +147,51 @@ def create_remote_dir(
     remote_dir: str,
     cancel: CancelToken | None = None,
 ) -> None:
-    """在远端建一个目录。同名已存在时 kuake 也返回成功，不额外处理。"""
-    kuake = toolset.require(KUAKE)
-    result = run_command(
-        [str(kuake.path), "create", name, remote_dir],
-        env=kuake_env(config),
-        timeout=REMOTE_TIMEOUT,
-        cancel=cancel,
-    )
-    if result.returncode != 0:
-        raise WebSyncError(
-            KIND_TRANSFER, f"建目录失败：{remote_join(remote_dir, name)}", problems=[result.tail]
-        )
-    payload = parse_kuake_envelope(result.stdout, f"建目录 {name}")
-    if payload.get("success") is not True:
-        raise WebSyncError(
-            KIND_TRANSFER,
-            f"建目录被拒绝：{remote_join(remote_dir, name)}",
-            problems=[str(payload.get("message", ""))],
-        )
+    """在远端建一个目录。"""
+    provider = resolve_provider(config, toolset)
+    provider.create_dir(remote_dir, name, cancel=cancel)
 
 
-def parse_kuake_envelope(stdout: str, action: str) -> dict:
-    """kuake 的 stdout 是 JSON 信封。解析不了说明这条命令没走到正常路径。"""
-    text = stdout.strip()
-    if not text:
-        raise WebSyncError(KIND_TRANSFER, f"{action}没有返回任何内容", problems=["看命令日志"])
+def stat_remote(
+    config: Config,
+    toolset: Toolset,
+    name: str,
+    remote_dir: str | None = None,
+    cancel: CancelToken | None = None,
+) -> remote.RemoteEntry | None:
     try:
-        payload = json.loads(text)
-    except json.JSONDecodeError as exc:
-        raise WebSyncError(
-            KIND_TRANSFER,
-            f"{action}的输出不是 JSON",
-            problems=[str(exc), text[-400:]],
-        ) from exc
-    if not isinstance(payload, dict):
-        raise WebSyncError(KIND_TRANSFER, f"{action}的返回不是对象", problems=[text[-400:]])
-    return payload
+        remote.validate_entry_name(name)
+    except ValueError as exc:
+        raise WebSyncError(KIND_CONFIG, str(exc)) from exc
+    provider = resolve_provider(config, toolset)
+    return provider.stat(remote_dir or config.remote_dir, name, cancel=cancel)
 
 
-def require_upload_ok(result_stdout: str, expected: int, name: str) -> None:
-    """判定一次上传真的落地了。
-
-    kuake 遇同名会返回 ``success: true`` 与 ``SKIPPED``，退出码也是 0。
-    只认退出码会把「静默跳过」当成成功，这里必须解析信封。
-    """
-    payload = parse_kuake_envelope(result_stdout, f"上传 {name}")
-    code = str(payload.get("code", ""))
-    if payload.get("success") is not True:
+def delete_remote(
+    config: Config,
+    toolset: Toolset,
+    name: str,
+    remote_dir: str | None = None,
+    *,
+    recursive: bool = False,
+    cancel: CancelToken | None = None,
+) -> None:
+    try:
+        remote.validate_delete_name(name)
+    except ValueError as exc:
+        raise WebSyncError(KIND_CONFIG, str(exc)) from exc
+    provider = resolve_provider(config, toolset)
+    target_dir = remote_dir or config.remote_dir
+    entry = provider.stat(target_dir, name, cancel=cancel)
+    if entry is None:
+        raise WebSyncError(KIND_TRANSFER, f"远端不存在：{name}")
+    if entry.is_dir and not recursive:
         raise WebSyncError(
-            KIND_TRANSFER,
-            f"上传失败：{name}",
-            problems=[str(payload.get("message") or code or "未知原因")],
+            KIND_CONFIG,
+            f"目标是目录，需要 --recursive：{name}",
+            problems=[f"确认要删除整个目录后再加 --recursive：{name}"],
         )
-    if code != "OK":
-        hint = "kuake 遇同名默认跳过，且不比对大小" if code == "SKIPPED" else "换一个时间戳前缀重来"
-        raise WebSyncError(
-            KIND_VERIFY,
-            f"上传未真正写入：{name}（{code}）",
-            problems=[str(payload.get("message") or ""), hint],
-        )
-    data = payload.get("data")
-    if not isinstance(data, dict) or not isinstance(data.get("size"), int):
-        raise WebSyncError(
-            KIND_TRANSFER,
-            f"上传返回缺 size：{name}",
-            problems=[str(payload)[:400]],
-        )
-    if data["size"] != expected:
-        raise WebSyncError(
-            KIND_VERIFY,
-            f"上传字节数不一致：{name}",
-            problems=[f"本地 {expected} B，服务端报告 {data['size']} B"],
-        )
+    provider.delete(target_dir, name, recursive=recursive, cancel=cancel)
 
 
 def _wait_for_remote(
@@ -324,7 +211,7 @@ def _wait_for_remote(
     1.6 GB 上传后索引可能滞后几十秒，所以退避到一分钟量级，
     并把 list 自身的瞬时失败也算作「还没看到」。
     """
-    kuake = toolset.require(KUAKE)
+    provider = resolve_provider(config, toolset)
     last = -1
     delay = first_delay
     problems: list[str] = []
@@ -332,8 +219,8 @@ def _wait_for_remote(
         if cancel is not None and cancel.cancelled:
             raise Cancelled()
         try:
-            files = remote.list_dir(
-                kuake, remote_dir, env=kuake_env(config), cancel=cancel
+            files = provider.list_entries(
+                remote_dir, cancel=cancel, include_sidecars=True
             )
         except Cancelled:
             raise
@@ -357,7 +244,7 @@ def _wait_for_remote(
     )
 
 
-# ---------------------------------------------------------------- 上传
+# ---------------------------------------------------------------- 暂存
 
 
 def _stage(source: Path, token: str) -> Path:
@@ -379,6 +266,22 @@ def _stage(source: Path, token: str) -> Path:
     return staged
 
 
+def _cleanup_staged(staged: Path) -> None:
+    """删除暂存主文件及其 .part 半成品；成功、失败或中断都调用。"""
+    staged.unlink(missing_ok=True)
+    staged.with_name(staged.name + ".part").unlink(missing_ok=True)
+
+
+def _snapshot_name(prefix: str, filename: str) -> str:
+    try:
+        return snapshot_name(prefix, filename)
+    except ValueError as exc:
+        raise WebSyncError(KIND_CONFIG, str(exc)) from exc
+
+
+# ---------------------------------------------------------------- 上传
+
+
 def _upload_staged(
     config: Config,
     toolset: Toolset,
@@ -391,24 +294,33 @@ def _upload_staged(
     cancel: CancelToken | None = None,
     verify_attempts: int = VERIFY_ATTEMPTS,
     verify_delay: float = VERIFY_FIRST_DELAY,
+    archived: bool = False,
 ) -> PushOutcome:
     """把一个准备好的文件传到远端：先传 sha256 旁文件，再传主文件，最后核对字节数。"""
-    kuake = toolset.require(KUAKE)
+    provider = resolve_provider(config, toolset)
     sidecar_name = f"{name}{SHA256_SUFFIX}"
-    remote_path = remote_join(remote_dir, name)
-    sidecar_remote = remote_join(remote_dir, sidecar_name)
 
     if on_step:
         on_step(f"检查远端是否已有 {name}")
     existing = remote.find(
-        remote.list_dir(kuake, remote_dir, env=kuake_env(config), cancel=cancel),
+        provider.list_entries(
+            remote_dir,
+            cancel=cancel,
+            allow_missing=True,
+            include_sidecars=True,
+        ),
         name,
     )
     if existing is not None:
+        hint = (
+            "kuake 遇同名会静默跳过且不比对大小，换一个时间戳前缀重来"
+            if provider.name == "quark"
+            else "远端同名文件不会被覆盖，换一个时间戳前缀重来"
+        )
         raise WebSyncError(
             KIND_VERIFY,
             f"远端已有同名文件：{name}",
-            problems=["kuake 遇同名会静默跳过且不比对大小，换一个时间戳前缀重来"],
+            problems=[hint],
         )
 
     size = staged.stat().st_size
@@ -421,19 +333,7 @@ def _upload_staged(
             on_step("上传校验文件")
         sidecar.write_text(f"{digest}  {name}\n", encoding="utf-8")
         sidecar_size = sidecar.stat().st_size
-        sidecar_result = run_command(
-            [str(kuake.path), "upload", str(sidecar), sidecar_remote],
-            env=kuake_env(config),
-            timeout=None,
-            cancel=cancel,
-        )
-        if sidecar_result.returncode != 0:
-            raise WebSyncError(
-                KIND_TRANSFER,
-                f"上传校验文件失败：{sidecar_name}",
-                problems=[sidecar_result.tail],
-            )
-        require_upload_ok(sidecar_result.stdout, sidecar_size, sidecar_name)
+        provider.upload_file(sidecar, remote_dir, sidecar_name, cancel=cancel)
         _wait_for_remote(
             config,
             toolset,
@@ -448,16 +348,13 @@ def _upload_staged(
 
         if on_step:
             on_step(f"上传 {name}（{human_size(size)}）")
-        result = run_command(
-            [str(kuake.path), "upload", str(staged), remote_path],
-            env=kuake_env(config),
-            timeout=None,
+        provider.upload_file(
+            staged,
+            remote_dir,
+            name,
             on_progress=on_progress,
             cancel=cancel,
         )
-        if result.returncode != 0:
-            raise WebSyncError(KIND_TRANSFER, f"上传失败：{name}", problems=[result.tail])
-        require_upload_ok(result.stdout, size, name)
 
         if on_step:
             on_step("核对远端字节数")
@@ -475,7 +372,7 @@ def _upload_staged(
     finally:
         sidecar.unlink(missing_ok=True)
 
-    return PushOutcome(name=name, size=size, sha256=digest)
+    return PushOutcome(name=name, size=size, sha256=digest, archived=archived)
 
 
 def push(
@@ -497,8 +394,8 @@ def push(
     if not source.is_file():
         raise WebSyncError(KIND_TRANSFER, f"本地文件不存在：{source}")
 
-    stamp = prefix or make_prefix()
-    name = snapshot_name(stamp, source.name)
+    stamp = prefix if prefix is not None else make_prefix()
+    name = _snapshot_name(stamp, source.name)
     staged = _stage(source, uuid.uuid4().hex)
     try:
         if on_step:
@@ -528,7 +425,7 @@ def push(
         )
     finally:
         # 暂存文件不复用：失败重做只要几秒，留着会白占 1.6 GB。
-        staged.unlink(missing_ok=True)
+        _cleanup_staged(staged)
 
 
 def push_tree(
@@ -538,6 +435,7 @@ def push_tree(
     remote_dir: str | None = None,
     *,
     prefix: str | None = None,
+    archive: bool | None = None,
     on_progress: PROGRESS_CALLBACK = None,
     on_step: STEP_CALLBACK = None,
     cancel: CancelToken | None = None,
@@ -546,16 +444,50 @@ def push_tree(
 ) -> list[PushOutcome]:
     """上传整个目录。
 
-    远端建一个 ``<前缀>-<目录名>`` 的新目录，内部结构和文件名照搬，
-    不再给每个文件加前缀：新目录里不会有同名冲突。
+    gdrive 默认打包为不压缩 ``.tar`` 并带 ``.sha256`` 旁文件；
+    关闭归档或 quota 时逐文件上传，保留目录结构和文件名。
     """
     target_dir = remote_dir or config.remote_dir
     source = source.expanduser()
     if not source.is_dir():
         raise WebSyncError(KIND_TRANSFER, f"本地目录不存在：{source}")
+    provider = resolve_provider(config, toolset)
+    if archive is True and not provider.supports_archive:
+        raise WebSyncError(
+            KIND_CONFIG,
+            f"{provider.label} 不支持目录归档",
+            problems=["目录归档只用于 gdrive；去掉 --archive 即可"],
+        )
 
-    stamp = prefix or make_prefix()
-    root = snapshot_name(stamp, source.name)
+    stamp = prefix if prefix is not None else make_prefix()
+    use_archive = provider.supports_archive and (
+        config.gdrive.archive_dirs if archive is None else archive
+    )
+    if use_archive:
+        name = _snapshot_name(stamp, f"{source.name}.tar")
+        if on_step:
+            on_step(f"目录归档：把 {source.name} 打包成不压缩 {name}")
+        staged = _stage(source, uuid.uuid4().hex)
+        try:
+            archive_module.build_tar(source, staged, cancel=cancel)
+            outcome = _upload_staged(
+                config,
+                toolset,
+                staged,
+                target_dir,
+                name,
+                on_progress=on_progress,
+                on_step=on_step,
+                cancel=cancel,
+                verify_attempts=verify_attempts,
+                verify_delay=verify_delay,
+                archived=True,
+            )
+        finally:
+            _cleanup_staged(staged)
+        return [outcome]
+
+    root = _snapshot_name(stamp, source.name)
     if on_step:
         on_step(f"建远端目录 {remote_join(target_dir, root)}")
     create_remote_dir(config, toolset, root, target_dir, cancel=cancel)
@@ -605,7 +537,7 @@ def push_tree(
                 )
             )
         finally:
-            staged.unlink(missing_ok=True)
+            _cleanup_staged(staged)
     return outcomes
 
 
@@ -623,9 +555,9 @@ def pull(
     on_step: STEP_CALLBACK = None,
     cancel: CancelToken | None = None,
 ) -> PullOutcome:
-    """把一个远端文件下载到 ``local_dir``。"""
-    goquark = toolset.require(GOQUARK)
-    kuake = toolset.require(KUAKE)
+    """把一个远端文件下载到 ``local_dir``。归档约定的 .tar 自动安全解包。"""
+    remote.checked_entry_name(target.name, source="远端条目")
+    provider = resolve_provider(config, toolset)
     source_dir = remote_dir or config.remote_dir
 
     local_dir = local_dir.expanduser()
@@ -644,19 +576,15 @@ def pull(
 
     verified = False
     try:
-        remote_path = remote_join(source_dir, target.name)
         if on_step:
             on_step(f"下载 {target.name}（{human_size(target.size)}）")
-        result = run_command(
-            [str(goquark.path), "download", remote_path, str(part)],
-            env=goquark_env(config),
-            timeout=None,
+        provider.download_file(
+            source_dir,
+            target.name,
+            part,
             on_progress=on_progress,
             cancel=cancel,
         )
-        # goquark 失败时退出码仍是 0，只能认 stdout 里的 OK 行。
-        if "OK path=" not in result.stdout:
-            raise WebSyncError(KIND_TRANSFER, f"下载失败：{target.name}", problems=[result.tail])
         if not part.is_file() or part.stat().st_size == 0:
             raise WebSyncError(KIND_TRANSFER, f"下载产物为空：{part}")
 
@@ -669,36 +597,49 @@ def pull(
             )
 
         sidecar_name = f"{target.name}{SHA256_SUFFIX}"
-        files = remote.list_dir(kuake, source_dir, env=kuake_env(config), cancel=cancel)
+        files = provider.list_entries(
+            source_dir, cancel=cancel, include_sidecars=True
+        )
         if remote.find(files, sidecar_name) is not None:
             if on_step:
                 on_step("校验 sha256")
-            sidecar_result = run_command(
-                [
-                    str(goquark.path),
-                    "download",
-                    remote_join(source_dir, sidecar_name),
-                    str(sidecar_part),
-                ],
-                env=goquark_env(config),
-                timeout=None,
-                cancel=cancel,
-            )
-            if "OK path=" not in sidecar_result.stdout or not sidecar_part.is_file():
+            provider.download_file(source_dir, sidecar_name, sidecar_part, cancel=cancel)
+            if not sidecar_part.is_file():
                 raise WebSyncError(
                     KIND_TRANSFER,
                     f"下载校验文件失败：{sidecar_name}",
-                    problems=[sidecar_result.tail],
+                    problems=[f"缺少下载产物 {sidecar_part}"],
                 )
             expected = sidecar_part.read_text(encoding="utf-8", errors="replace").split()
+            if not expected:
+                raise WebSyncError(
+                    KIND_VERIFY,
+                    f"校验文件为空：{sidecar_name}",
+                    problems=["远端 .sha256 旁文件没有摘要"],
+                )
             actual = sha256_of(part)
-            if expected and expected[0] != actual:
+            if expected[0] != actual:
                 raise WebSyncError(
                     KIND_VERIFY,
                     f"sha256 不匹配：{target.name}",
                     problems=[f"期望 {expected[0]}", f"实际 {actual}"],
                 )
             verified = True
+
+        archive_name = archive_module.archive_dir_name(target.name)
+        if archive_name is not None:
+            if on_step:
+                on_step(f"解包归档 {target.name}")
+            destination = local_dir / archive_name
+            extracted = archive_module.safe_extract_tar(part, destination)
+            part.unlink(missing_ok=True)
+            return PullOutcome(
+                name=target.name,
+                path=extracted,
+                size=size,
+                sha256_verified=verified,
+                extracted=True,
+            )
 
         part.replace(final)
         return PullOutcome(name=target.name, path=final, size=size, sha256_verified=verified)
@@ -718,7 +659,8 @@ def pull_tree(
     on_step: STEP_CALLBACK = None,
     cancel: CancelToken | None = None,
 ) -> list[PullOutcome]:
-    """下载整个远端目录。逐个文件走 goquark，本地结构照搬。"""
+    """下载整个远端目录。逐个文件下载，本地结构照搬。"""
+    remote.checked_entry_name(target.name, source="远端条目")
     source_dir = remote_join(remote_dir or config.remote_dir, target.name)
     destination = local_dir.expanduser() / target.name
     if on_step:
@@ -731,6 +673,7 @@ def pull_tree(
     for entry in entries:
         if cancel is not None and cancel.cancelled:
             raise Cancelled()
+        remote.checked_entry_name(entry.name, source="远端目录列表")
         if entry.is_dir:
             outcomes.extend(
                 pull_tree(
@@ -764,6 +707,51 @@ def pull_tree(
     return outcomes
 
 
+def pull_named(
+    config: Config,
+    toolset: Toolset,
+    name: str,
+    local_dir: Path,
+    remote_dir: str | None = None,
+    *,
+    on_progress: PROGRESS_CALLBACK = None,
+    on_step: STEP_CALLBACK = None,
+    cancel: CancelToken | None = None,
+) -> list[PullOutcome]:
+    """按远端条目名下载文件或目录；归档 .tar 会自动解包。"""
+    target_dir = remote_dir or config.remote_dir
+    entry = stat_remote(config, toolset, name, target_dir, cancel=cancel)
+    if entry is None:
+        raise WebSyncError(
+            KIND_TRANSFER,
+            f"远端不存在：{name}",
+            problems=[f"远端目录 {target_dir} 里没有这个名字", "用 websync ls 查看远端列表"],
+        )
+    if entry.is_dir:
+        return pull_tree(
+            config,
+            toolset,
+            entry,
+            local_dir,
+            target_dir,
+            on_progress=on_progress,
+            on_step=on_step,
+            cancel=cancel,
+        )
+    return [
+        pull(
+            config,
+            toolset,
+            entry,
+            local_dir,
+            target_dir,
+            on_progress=on_progress,
+            on_step=on_step,
+            cancel=cancel,
+        )
+    ]
+
+
 # ---------------------------------------------------------------- 体检
 
 
@@ -793,57 +781,21 @@ def staging_free() -> int:
 def doctor(config: Config, toolset: Toolset | None = None) -> list[Check]:
     """一次性收集全部环境问题。不做短路，一次报完。"""
     toolset = toolset or resolve_tools(config)
+    provider = resolve_provider(config, toolset)
     checks: list[Check] = [Check("配置文件", True, str(config.path))]
+    checks.extend(provider.doctor())
 
-    for name, tool, scope in (
-        (KUAKE, toolset.kuake, SCOPE_ALL),
-        (GOQUARK, toolset.goquark, SCOPE_PULL),
-        (SQLITE3, toolset.sqlite3, SCOPE_PUSH),
-    ):
-        if tool is None:
-            checks.append(Check(name, False, "未找到可执行文件", scope))
-        else:
-            version = tools.probe_version(tool)
-            checks.append(
-                Check(name, True, f"{tool.path}" + (f"（{version}）" if version else ""), scope)
-            )
-
-    source = kuake_credential_source(config)
-    checks.append(
-        Check(
-            "kuake 凭证",
-            bool(source),
-            source or f"{config.goquark_config} 里缺 __pus/__puus",
-            SCOPE_ALL,
-        )
-    )
-
-    if toolset.kuake is None:
-        checks.append(Check("远端目录", False, "缺 kuake，无法列远端", SCOPE_ALL))
+    sqlite3 = toolset.sqlite3
+    if sqlite3 is None:
+        checks.append(Check(SQLITE3, False, "未找到可执行文件", SCOPE_PUSH))
     else:
-        try:
-            files = remote.list_dir(toolset.kuake, config.remote_dir, env=kuake_env(config))
-        except WebSyncError as exc:
-            checks.append(Check("远端目录", False, exc.message, SCOPE_ALL))
-        else:
-            entries = remote.sorted_entries(files)
-            checks.append(
-                Check(
-                    "远端目录",
-                    True,
-                    f"{config.remote_dir}，{len(entries)} 条",
-                    SCOPE_ALL,
-                )
-            )
-
-    if toolset.goquark is not None:
-        ok = bool(goquark_cookies(config))
+        version = tools.probe_version(sqlite3)
         checks.append(
             Check(
-                "goquark 登录",
-                ok,
-                "会话 cookie 齐全" if ok else f"{config.goquark_config} 缺 __pus/__puus",
-                SCOPE_PULL,
+                SQLITE3,
+                True,
+                f"{sqlite3.path}" + (f"（{version}）" if version else ""),
+                SCOPE_PUSH,
             )
         )
 

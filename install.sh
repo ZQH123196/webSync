@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
-# 一键安装 WebSync：uv、Python 环境、kuake、goquark。
+# 一键安装 WebSync：uv、Python 环境，并按 Provider 安装外部工具。
 #
-#   ./install.sh                 # 装本项目，可重复执行
-#   ./install.sh --force         # 重装两个外部工具
+#   ./install.sh                        # 默认 quark：装 kuake、goquark
+#   ./install.sh --provider gdrive      # 执行 uv sync 创建/校验 .venv 并检查 rclone
+#   ./install.sh --force                # 重装两个夸克外部工具
 #   INSTALL_DIR=/opt/bin ./install.sh
 #
 # 已经装好的东西一律跳过，不重复下载。
 # 装完只需要另一个命令：./start_webSync.sh
-# 支持 Linux / macOS，amd64 与 arm64。两个外部客户端都是 AGPL-3.0。
+# 支持 Linux / macOS，amd64 与 arm64。两个夸克客户端都是 AGPL-3.0。
 
 set -euo pipefail
 
@@ -17,20 +18,35 @@ INSTALL_DIR="${INSTALL_DIR:-$PWD/bin}"
 KUAKE_REPO="zhangjingwei/kuake_cli"
 GOQUARK_REPO="ButterFuture/GoQuark"
 FORCE=0
+PROVIDER="quark"
 
-for arg in "$@"; do
+while [ "$#" -gt 0 ]; do
+  arg="$1"
   case "$arg" in
     --force) FORCE=1 ;;
+    --provider)
+      [ "$#" -ge 2 ] || { echo "--provider 需要一个值：quark 或 gdrive" >&2; exit 2; }
+      PROVIDER="$2"
+      shift
+      ;;
+    --provider=*)
+      PROVIDER="${arg#*=}"
+      ;;
     -h|--help)
-      sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *) echo "未知参数：$arg" >&2; exit 2 ;;
   esac
+  shift
 done
 
+case "$PROVIDER" in
+  quark|gdrive) ;;
+  *) echo "--provider 只接受 quark 或 gdrive，收到：$PROVIDER" >&2; exit 2 ;;
+esac
+
 need() { command -v "$1" >/dev/null 2>&1 || { echo "缺少命令：$1" >&2; exit 1; }; }
-need curl
 
 # 清掉可能残留的代理变量。AutoDL 学术加速已停止维护，不再 source
 # /etc/network_turbo；残留的 http_proxy 会让 curl 连不上。
@@ -48,6 +64,7 @@ ensure_uv() {
     return 0
   fi
 
+  need curl
   echo "未找到 uv，开始安装（官方脚本，装到 ~/.local/bin）"
   curl -LsSf https://astral.sh/uv/install.sh | sh
   PATH="$HOME/.local/bin:$PATH"
@@ -228,14 +245,20 @@ mkdir -p "$INSTALL_DIR"
 setup_network
 ensure_uv
 
-echo "平台：$os/$arch   安装目录：$INSTALL_DIR"
+echo "平台：$os/$arch   安装目录：$INSTALL_DIR   Provider：$PROVIDER"
 echo
-echo "== kuake（上传） =="
-install_kuake
+if [ "$PROVIDER" = "quark" ]; then
+  need curl
+  echo "== kuake（上传） =="
+  install_kuake
 
-echo
-echo "== goquark（取回） =="
-install_goquark
+  echo
+  echo "== goquark（取回） =="
+  install_goquark
+else
+  echo "== 夸克工具 =="
+  echo "Provider=gdrive，跳过 kuake 与 goquark 下载。"
+fi
 
 echo
 echo "== Python 环境 =="
@@ -246,32 +269,60 @@ else
 fi
 uv sync --frozen --quiet
 
-echo
-echo "== 登录态 =="
-seed_login
+if [ "$PROVIDER" = "quark" ]; then
+  echo
+  echo "== 登录态 =="
+  seed_login
 
-echo
-echo "== 自检 =="
-for tool in kuake goquark; do
-  existing_tool "$tool" >/dev/null || { echo "$tool 未落盘到 $INSTALL_DIR" >&2; exit 1; }
-done
-KUAKE_BIN=$(existing_tool kuake)
-GOQUARK_BIN=$(existing_tool goquark)
-printf '%-8s %s\n' kuake "$(kuake_version_of "$KUAKE_BIN")"
-printf '%-8s %s\n' goquark "$(goquark_version_of "$GOQUARK_BIN")"
-printf '%-8s %s\n' websync "$(uv run --frozen websync --version)"
+  echo
+  echo "== 自检 =="
+  for tool in kuake goquark; do
+    existing_tool "$tool" >/dev/null || { echo "$tool 未落盘到 $INSTALL_DIR" >&2; exit 1; }
+  done
+  KUAKE_BIN=$(existing_tool kuake)
+  GOQUARK_BIN=$(existing_tool goquark)
+  printf '%-8s %s\n' kuake "$(kuake_version_of "$KUAKE_BIN")"
+  printf '%-8s %s\n' goquark "$(goquark_version_of "$GOQUARK_BIN")"
+  printf '%-8s %s\n' websync "$(uv run --frozen websync --version)"
 
-echo
-if [ "$INSTALL_DIR" = "$PWD/bin" ]; then
-  echo "两个工具都装在项目里，不依赖 PATH。"
+  echo
+  if [ "$INSTALL_DIR" = "$PWD/bin" ]; then
+    echo "两个工具都装在项目里，不依赖 PATH。"
+  else
+    echo "注意：装到了项目之外，WebSync 需要它在 PATH 里才能找到。"
+    case ":$PATH:" in
+      *":$INSTALL_DIR:"*) ;;
+      *) echo "  追加：export PATH=\"$INSTALL_DIR:\$PATH\"" ;;
+    esac
+  fi
+
+  echo
+  echo "装完了。启动：./start_webSync.sh"
+  echo "登录态在 config/goquark.json，随项目复制走。"
 else
-  echo "注意：装到了项目之外，WebSync 需要它在 PATH 里才能找到。"
-  case ":$PATH:" in
-    *":$INSTALL_DIR:"*) ;;
-    *) echo "  追加：export PATH=\"$INSTALL_DIR:\$PATH\"" ;;
-  esac
+  echo
+  echo "== rclone 自检 =="
+  RCLONE_BIN=""
+  if found=$(existing_tool rclone); then
+    RCLONE_BIN="$found"
+  elif command -v rclone >/dev/null 2>&1; then
+    RCLONE_BIN=$(command -v rclone)
+  elif [ -x "$HOME/.local/bin/rclone" ]; then
+    RCLONE_BIN="$HOME/.local/bin/rclone"
+  fi
+  printf '%-8s %s\n' websync "$(uv run --frozen websync --version)"
+  if [ -z "$RCLONE_BIN" ]; then
+    echo "未找到 rclone。Google Drive Provider 需要官方 rclone：" >&2
+    echo "  1. curl https://rclone.org/install.sh | sudo bash" >&2
+    echo "  2. 或 sudo apt-get install -y rclone" >&2
+    echo "  3. 或把官方二进制放到 $INSTALL_DIR/rclone" >&2
+    echo "装好 rclone 后配置独立 rclone.conf（权限 600，不入 git）：" >&2
+    echo "  rclone config --config $PWD/config/rclone.conf" >&2
+    echo '  无浏览器 / Colab：先在有浏览器的机器跑 rclone authorize "drive"，再把 token 粘进配置' >&2
+    echo "然后跑：./start_webSync.sh --provider gdrive doctor" >&2
+    exit 1
+  fi
+  printf '%-8s %s\n' rclone "$("$RCLONE_BIN" version 2>&1 | sed -n '1p')"
+  echo "rclone 已就绪。下一步配置 config/rclone.conf（权限 600），再跑 doctor。"
+  echo "装完了。启动：./start_webSync.sh --provider gdrive"
 fi
-
-echo
-echo "装完了。启动：./start_webSync.sh"
-echo "登录态在 config/goquark.json，随项目复制走。"

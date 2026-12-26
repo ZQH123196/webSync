@@ -62,25 +62,30 @@ def export_snapshot(
     if part.exists():
         part.unlink()
 
-    result = run_command(
-        [str(sqlite3), str(source), f".backup {part.name}"],
-        cwd=destination.parent,
-        timeout=600.0,
-        cancel=cancel,
-    )
-    if result.returncode != 0:
-        raise WebSyncError(
-            KIND_TRANSFER,
-            f"导出失败：{source}",
-            problems=[result.tail],
+    try:
+        result = run_command(
+            [str(sqlite3), str(source), f".backup {part.name}"],
+            cwd=destination.parent,
+            timeout=600.0,
+            cancel=cancel,
         )
-    if not part.is_file() or part.stat().st_size == 0:
-        raise WebSyncError(KIND_TRANSFER, f"导出产物为空：{part}")
+        if result.returncode != 0:
+            raise WebSyncError(
+                KIND_TRANSFER,
+                f"导出失败：{source}",
+                problems=[result.tail],
+            )
+        if not part.is_file() or part.stat().st_size == 0:
+            raise WebSyncError(KIND_TRANSFER, f"导出产物为空：{part}")
 
-    verdict = integrity_check(sqlite3, part, cancel)
-    if verdict != "ok":
+        verdict = integrity_check(sqlite3, part, cancel)
+        if verdict != "ok":
+            raise WebSyncError(
+                KIND_TRANSFER, f"快照未通过完整性检查：{part}", problems=[verdict[:400]]
+            )
+
+        part.replace(destination)
+    except BaseException:
         part.unlink(missing_ok=True)
-        raise WebSyncError(KIND_TRANSFER, f"快照未通过完整性检查：{part}", problems=[verdict[:400]])
-
-    part.replace(destination)
+        raise
     return destination

@@ -10,6 +10,8 @@ import pytest
 
 from websync import tools
 
+pytestmark = [pytest.mark.fast]
+
 
 @pytest.fixture
 def versioned_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:

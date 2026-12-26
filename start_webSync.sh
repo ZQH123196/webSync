@@ -20,14 +20,16 @@ fi
 
 # 没装环境就直接说清楚，不要让 uv 在启动时现场联网装依赖。
 if [ ! -x ".venv/bin/websync" ]; then
-    echo "Python 环境还没装。先跑：./install.sh" >&2
+    echo "Python 环境还没装。先跑：./install.sh 或 ./install.sh --provider gdrive" >&2
+    echo "也可以直接跑：uv sync --frozen" >&2
     exit 1
 fi
 
 # 交互界面必须有终端。被重定向或从管道调起时直接拒绝，不要让它画到一半退出。
 if [ "$#" -eq 0 ] && [ ! -t 0 ]; then
     echo "交互界面需要终端。" >&2
-    echo "只做检查请带子命令：$0 doctor | $0 ls | $0 init" >&2
+    echo "只做检查请带子命令：$0 doctor | $0 ls | $0 init | $0 upload" >&2
+    echo "使用 Google Drive 时加全局选项：$0 --provider gdrive doctor" >&2
     exit 2
 fi
 
