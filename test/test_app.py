@@ -11,7 +11,7 @@ import asyncio
 import pytest
 from textual.widgets import DataTable, Static
 
-from websync import disks, remote
+from websync import disks, history, remote
 from websync.app import UploadConfirmScreen, WebSyncApp
 
 from .conftest import Sandbox
@@ -482,3 +482,71 @@ def test_confirm_notes_when_staging_space_is_short(tmp_path) -> None:
 
     assert "余量不足" in short
     assert "未取到" in unknown
+
+
+def test_history_replay_download_directory_goes_through_pull_named(
+    config, sandbox: Sandbox,
+) -> None:
+    """历史里的远端目录重放要按真实类型走 pull_tree，而不是当普通文件下载。"""
+    remote_root = sandbox.remote / "旧备份"
+    (remote_root / "子目录").mkdir(parents=True)
+    (remote_root / "a.txt").write_text("A", encoding="utf-8")
+    (remote_root / "子目录" / "b.txt").write_text("B", encoding="utf-8")
+    inbox = sandbox.root / "inbox"
+    store = history.History.open()
+    store.record_transfer(
+        history.KIND_DOWNLOAD, str(inbox), "/", "旧备份", config.provider
+    )
+    store.save()
+
+    async def scenario() -> bool:
+        app = WebSyncApp(config)
+        async with app.run_test(size=(140, 40)) as pilot:
+            await pilot.pause(0.4)
+            await pilot.press("h")
+            await pilot.pause(0.3)
+            table = app.screen.query_one("#history-table", DataTable)
+            for index in range(table.row_count):
+                if "旧备份" in str(table.get_row_at(index)[1]):
+                    table.move_cursor(row=index)
+                    break
+            await pilot.press("enter")
+            for _ in range(200):
+                await pilot.pause(0.05)
+                if (inbox / "旧备份" / "子目录" / "b.txt").is_file():
+                    return True
+        return False
+
+    assert asyncio.run(scenario())
+    assert (inbox / "旧备份" / "a.txt").read_text(encoding="utf-8") == "A"
+    assert (inbox / "旧备份" / "子目录" / "b.txt").read_text(encoding="utf-8") == "B"
+
+
+def test_history_records_provider_for_remote_navigation_and_transfer(
+    config, sandbox: Sandbox,
+) -> None:
+    (sandbox.remote / "别处").mkdir()
+
+    async def scenario() -> tuple[str, str]:
+        app = WebSyncApp(config)
+        async with app.run_test(size=(140, 40)) as pilot:
+            await pilot.pause(0.4)
+            app._goto_remote("/别处")
+            await pilot.pause(0.3)
+            remote_entry = next(
+                entry
+                for entry in app.history.recent_dirs()
+                if entry.pane == history.PANE_REMOTE and entry.path == "/别处"
+            )
+            app.run_upload(sandbox.db_dir / "system.db", "/")
+            for _ in range(200):
+                await pilot.pause(0.05)
+                if any(
+                    entry.kind == history.KIND_UPLOAD
+                    for entry in app.history.recent_transfers()
+                ):
+                    break
+            transfer = app.history.recent_transfers()[0]
+            return remote_entry.provider, transfer.provider
+
+    assert asyncio.run(scenario()) == ("quark", "quark")

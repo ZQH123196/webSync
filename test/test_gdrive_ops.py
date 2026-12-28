@@ -896,3 +896,23 @@ def test_gdrive_archive_wildcard_names_roundtrip(config, sandbox: Sandbox) -> No
     assert (target / "a[1].txt").read_text(encoding="utf-8") == "A"
     assert (target / "x*y?.txt").read_text(encoding="utf-8") == "B"
     assert (target / "子目录[2]" / "q?.txt").read_text(encoding="utf-8") == "C"
+
+
+def test_gdrive_pull_named_without_sidecar_rejects_truncated_file(
+    config, sandbox: Sandbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Google Drive 同样：无旁文件时按真实 size 校验，截断判失败。"""
+    gconfig = write_gdrive_config(sandbox)
+    stored = sandbox.remote / f"{PREFIX}-novel.db"
+    stored.write_bytes((sandbox.db_dir / "novel.db").read_bytes())
+    assert not (sandbox.remote / f"{PREFIX}-novel.db.sha256").exists()
+    monkeypatch.setenv("FAKE_RCLONE_TRUNCATE_DOWNLOAD", "10")
+    inbox = sandbox.root / "inbox"
+
+    with pytest.raises(WebSyncError) as caught:
+        ops.pull_named(gconfig, _toolset(gconfig), f"{PREFIX}-novel.db", inbox)
+
+    assert caught.value.kind == KIND_VERIFY
+    assert "字节数" in caught.value.message
+    assert not (inbox / f"{PREFIX}-novel.db").exists()
+    assert list(inbox.glob("*.part")) == []

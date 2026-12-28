@@ -684,11 +684,12 @@ class WebSyncApp(App[None]):
         self.refresh_local()
 
     def _remember_dir(self, pane: str, path: str) -> None:
-        self.history.record_dir(pane, path)
+        provider = self.config.provider if pane == history.PANE_REMOTE else ""
+        self.history.record_dir(pane, path, provider)
         self.history.save()
 
     def _remember_transfer(self, kind: str, local: str, remote_dir: str, name: str) -> None:
-        self.history.record_transfer(kind, local, remote_dir, name)
+        self.history.record_transfer(kind, local, remote_dir, name, self.config.provider)
         self.history.save()
 
     def action_goto(self) -> None:
@@ -715,7 +716,9 @@ class WebSyncApp(App[None]):
 
     def _history_rows(self) -> list[tuple[HistoryChoice, str, str, str, str]]:
         rows: list[tuple[HistoryChoice, str, str, str, str]] = []
-        for entry in self.history.recent_transfers():
+        # 历史按当前 Provider 过滤：旧的无 provider 记录按夸克归属处理，
+        # 避免在 Google Drive 下重放夸克路径，反之亦然。
+        for entry in self.history.transfers_for(self.config.provider):
             when = self._stamp(entry.last)
             if entry.kind == history.KIND_UPLOAD:
                 content = f"↑ {entry.name} → {entry.remote_dir}"
@@ -735,7 +738,7 @@ class WebSyncApp(App[None]):
                     name=entry.name,
                 )
                 rows.append((choice, "下载", content, "-", when))
-        for entry in self.history.recent_dirs():
+        for entry in self.history.dirs_for(self.config.provider):
             pane = "远端" if entry.pane == history.PANE_REMOTE else "本地"
             choice = HistoryChoice(kind="dir", pane=entry.pane, path=entry.path)
             rows.append((choice, pane, entry.path, str(entry.count), self._stamp(entry.last)))
@@ -764,8 +767,9 @@ class WebSyncApp(App[None]):
             self._request_upload(source, choice.remote_dir)
         elif choice.kind == history.KIND_DOWNLOAD:
             self._set_active("remote")
-            entry = remote.RemoteEntry(name=choice.name, size=0)
-            self.run_download(entry, choice.remote_dir, Path(choice.local))
+            # 历史里只有名字。统一经 ops.pull_named 先 stat 取真实 size 与 is_dir，
+            # 再分派 pull / pull_tree，避免硬造 size=0 跳过字节数核对或把目录当文件。
+            self.run_download_named(choice.name, choice.remote_dir, Path(choice.local))
 
     def action_cancel(self) -> None:
         if self.busy:
@@ -1040,6 +1044,70 @@ class WebSyncApp(App[None]):
             self._call_ui(self._log, f"{entry.name} 已中断")
         except WebSyncError as exc:
             self._call_ui(self._log, f"{entry.name} 失败：{exc.message}")
+            for problem in exc.problems:
+                self._call_ui(self._log, f"  {problem}")
+        finally:
+            self._finish_worker()
+        self._call_ui(self.refresh_local)
+
+    @work(thread=True, exclusive=True, group="transfer")
+    def run_download_named(
+        self,
+        name: str,
+        remote_dir: str,
+        local_dir: Path | None = None,
+    ) -> None:
+        """按远端条目名重放历史下载：stat 取真实类型与大小后分派。"""
+        if self._shutdown_requested:
+            return
+        target_dir = local_dir or self.local_path
+        self._call_ui(self._set_busy, True)
+        self._call_ui(self._clear_task_rows)
+        self.cancel_token = CancelToken()
+        token = self.cancel_token
+        key = self.task_key(name, uuid.uuid4().hex[:8])
+        self._call_ui(self._add_task_row, key, name)
+        try:
+            outcomes = ops.pull_named(
+                self.config,
+                self.toolset,
+                name,
+                target_dir,
+                remote_dir,
+                on_progress=lambda progress: self._call_ui(self._on_progress, key, progress),
+                on_step=lambda message: self._call_ui(self._log, message),
+                cancel=token,
+            )
+            if len(outcomes) == 1:
+                outcome = outcomes[0]
+                suffix = "sha256 已校验" if outcome.sha256_verified else "只核对了字节数"
+                if outcome.extracted:
+                    self._call_ui(
+                        self._log,
+                        f"完成：已解包 {name} → {outcome.path}"
+                        f"（{human_size(outcome.size)}，{suffix}）",
+                    )
+                else:
+                    self._call_ui(
+                        self._log,
+                        f"完成：{outcome.path}（{human_size(outcome.size)}，{suffix}）",
+                    )
+            else:
+                self._call_ui(
+                    self._log,
+                    f"{name} 完成：{len(outcomes)} 个文件 → {target_dir / name}",
+                )
+            self._call_ui(
+                self._remember_transfer,
+                history.KIND_DOWNLOAD,
+                str(target_dir),
+                remote_dir,
+                name,
+            )
+        except Cancelled:
+            self._call_ui(self._log, f"{name} 已中断")
+        except WebSyncError as exc:
+            self._call_ui(self._log, f"{name} 失败：{exc.message}")
             for problem in exc.problems:
                 self._call_ui(self._log, f"  {problem}")
         finally:

@@ -19,6 +19,17 @@ PANE_REMOTE = "remote"
 PANE_LOCAL = "local"
 KIND_UPLOAD = "upload"
 KIND_DOWNLOAD = "download"
+LEGACY_PROVIDER = "quark"
+
+
+def effective_provider(provider: str) -> str:
+    """旧记录没有 provider 字段，只可能出自多 Provider 之前的夸克版本。
+
+    远端目录条目与传输记录在读取、过滤和重放前都按这个归属判断：
+    默认配置（夸克）仍能看到旧记录，Google Drive 下旧记录不会跨 Provider 重放。
+    本地目录条目与 Provider 无关，不参与过滤。
+    """
+    return provider or LEGACY_PROVIDER
 
 
 @dataclass
@@ -27,6 +38,7 @@ class DirEntry:
     path: str
     count: int = 1
     last: float = 0.0
+    provider: str = ""
 
 
 @dataclass
@@ -36,6 +48,7 @@ class TransferEntry:
     remote_dir: str
     name: str
     last: float = 0.0
+    provider: str = ""
 
 
 @dataclass
@@ -80,24 +93,49 @@ class History:
 
     # ---------------- 记录 ----------------
 
-    def record_dir(self, pane: str, path: str) -> None:
+    def record_dir(self, pane: str, path: str, provider: str = "") -> None:
         if pane not in (PANE_REMOTE, PANE_LOCAL) or not path:
             return
+        # 本地目录不属于任何一个 Provider，不记录 provider。
+        stored_provider = provider if pane == PANE_REMOTE else ""
         now = time.time()
         for entry in self.dirs:
-            if entry.pane == pane and entry.path == path:
+            same_provider = (
+                pane == PANE_LOCAL
+                or effective_provider(entry.provider) == effective_provider(stored_provider)
+            )
+            if entry.pane == pane and entry.path == path and same_provider:
                 entry.count += 1
                 entry.last = now
+                if pane == PANE_REMOTE and not entry.provider:
+                    # 旧的夸克条目被再次访问时补上 Provider 归属。
+                    entry.provider = stored_provider
                 break
         else:
-            self.dirs.append(DirEntry(pane=pane, path=path, count=1, last=now))
+            self.dirs.append(
+                DirEntry(
+                    pane=pane,
+                    path=path,
+                    count=1,
+                    last=now,
+                    provider=stored_provider,
+                )
+            )
         self.dirs.sort(key=lambda entry: (entry.count, entry.last), reverse=True)
         del self.dirs[DIR_LIMIT:]
 
-    def record_transfer(self, kind: str, local: str, remote_dir: str, name: str) -> None:
+    def record_transfer(
+        self,
+        kind: str,
+        local: str,
+        remote_dir: str,
+        name: str,
+        provider: str = "",
+    ) -> None:
         if kind not in (KIND_UPLOAD, KIND_DOWNLOAD) or not name:
             return
         now = time.time()
+        target_provider = effective_provider(provider)
         self.transfers = [
             entry
             for entry in self.transfers
@@ -106,11 +144,19 @@ class History:
                 and entry.local == local
                 and entry.remote_dir == remote_dir
                 and entry.name == name
+                and effective_provider(entry.provider) == target_provider
             )
         ]
         self.transfers.insert(
             0,
-            TransferEntry(kind=kind, local=local, remote_dir=remote_dir, name=name, last=now),
+            TransferEntry(
+                kind=kind,
+                local=local,
+                remote_dir=remote_dir,
+                name=name,
+                last=now,
+                provider=provider,
+            ),
         )
         del self.transfers[TRANSFER_LIMIT:]
 
@@ -121,6 +167,24 @@ class History:
 
     def recent_transfers(self) -> list[TransferEntry]:
         return sorted(self.transfers, key=lambda entry: entry.last, reverse=True)
+
+    def dirs_for(self, provider: str) -> list[DirEntry]:
+        """当前 Provider 可见的目录历史：本地目录全可见，远端目录按 Provider 隔离。"""
+        wanted = effective_provider(provider)
+        return [
+            entry
+            for entry in self.recent_dirs()
+            if entry.pane == PANE_LOCAL or effective_provider(entry.provider) == wanted
+        ]
+
+    def transfers_for(self, provider: str) -> list[TransferEntry]:
+        """当前 Provider 可见的传输历史；旧无 provider 记录按夸克归属，不串到其他 Provider。"""
+        wanted = effective_provider(provider)
+        return [
+            entry
+            for entry in self.recent_transfers()
+            if effective_provider(entry.provider) == wanted
+        ]
 
 
 def _parse_dirs(raw: object) -> list[DirEntry]:
@@ -136,12 +200,14 @@ def _parse_dirs(raw: object) -> list[DirEntry]:
             continue
         count = item.get("count")
         last = item.get("last")
+        provider = item.get("provider")
         picked.append(
             DirEntry(
                 pane=pane,
                 path=path,
                 count=count if isinstance(count, int) and count > 0 else 1,
                 last=float(last) if isinstance(last, (int, float)) else 0.0,
+                provider=provider if isinstance(provider, str) else "",
             )
         )
     return picked[:DIR_LIMIT]
@@ -163,6 +229,7 @@ def _parse_transfers(raw: object) -> list[TransferEntry]:
         if not all(isinstance(value, str) for value in (name, local, remote_dir)):
             continue
         last = item.get("last")
+        provider = item.get("provider")
         picked.append(
             TransferEntry(
                 kind=kind,
@@ -170,6 +237,7 @@ def _parse_transfers(raw: object) -> list[TransferEntry]:
                 remote_dir=str(remote_dir),
                 name=str(name),
                 last=float(last) if isinstance(last, (int, float)) else 0.0,
+                provider=provider if isinstance(provider, str) else "",
             )
         )
     return picked[:TRANSFER_LIMIT]

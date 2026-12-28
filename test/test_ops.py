@@ -508,3 +508,51 @@ def test_quark_wildcard_filename_list_upload_download_roundtrip(
 
     assert outcomes[0].sha256_verified is True
     assert outcomes[0].path.read_text(encoding="utf-8") == "通配符内容"
+
+
+def test_pull_named_without_sidecar_still_verifies_size(
+    config, sandbox: Sandbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """没有 .sha256 旁文件时，仍按远端真实 size 校验字节数；截断必须失败。"""
+    stored = _seed_remote(sandbox, MAIN)
+    assert not (sandbox.remote / f"{MAIN}.sha256").exists()
+    monkeypatch.setenv("FAKE_GOQUARK_TRUNCATE", "1")
+    inbox = sandbox.root / "inbox"
+
+    with pytest.raises(WebSyncError) as caught:
+        ops.pull_named(config, _toolset(config), MAIN, inbox)
+
+    assert caught.value.kind == KIND_VERIFY
+    assert "字节数" in caught.value.message
+    assert list(inbox.glob("*.part")) == []
+    assert not (inbox / MAIN).exists()
+    assert stored.stat().st_size > 100
+
+
+def test_pull_named_without_sidecar_accepts_matching_size(
+    config, sandbox: Sandbox
+) -> None:
+    stored = _seed_remote(sandbox, MAIN)
+    assert not (sandbox.remote / f"{MAIN}.sha256").exists()
+    inbox = sandbox.root / "inbox"
+
+    outcomes = ops.pull_named(config, _toolset(config), MAIN, inbox)
+
+    assert len(outcomes) == 1
+    assert outcomes[0].sha256_verified is False
+    assert outcomes[0].size == stored.stat().st_size
+    assert outcomes[0].path == inbox / MAIN
+
+
+def test_pull_named_directory_walks_pull_tree(config, sandbox: Sandbox) -> None:
+    remote_root = sandbox.remote / "旧备份"
+    (remote_root / "子目录").mkdir(parents=True)
+    (remote_root / "a.txt").write_text("A", encoding="utf-8")
+    (remote_root / "子目录" / "b.txt").write_text("B", encoding="utf-8")
+    inbox = sandbox.root / "inbox"
+
+    outcomes = ops.pull_named(config, _toolset(config), "旧备份", inbox)
+
+    assert len(outcomes) == 2
+    assert (inbox / "旧备份" / "a.txt").read_text(encoding="utf-8") == "A"
+    assert (inbox / "旧备份" / "子目录" / "b.txt").read_text(encoding="utf-8") == "B"
