@@ -479,7 +479,7 @@ uv run websync init [--force]              # 写出配置模板
 uv run websync steps                       # 当前 Provider 的操作步骤
 uv run websync doctor [--for all|push|pull] [--json]
 uv run websync ls [--json] [--keep N]
-uv run websync upload <local> [--to /远端目录] [--prefix 14位] [--archive/--no-archive] [--json]
+uv run websync upload <local> [--to /远端目录] [--prefix 14位] [--archive/--no-archive] [--merge] [--json]
 uv run websync download <remote-name> [--to 本地目录] [--json]
 uv run websync stat <remote-name> [--json]
 uv run websync rm <remote-name> [--recursive] [--json]
@@ -491,6 +491,7 @@ uv run websync rm <remote-name> [--recursive] [--json]
 uv run websync --provider gdrive ls --json --keep 5
 uv run websync --provider gdrive upload ./novel.db --to /我的项目/db --prefix 20261029100147 --json
 uv run websync --provider gdrive upload ./备份目录 --no-archive
+uv run websync --provider quark upload ./run --to /项目/book/zh-Hans/tts-single/prod_run1 --no-archive --merge --json
 uv run websync --provider gdrive stat 20261029100147-novel.db --json
 uv run websync --provider gdrive download 20261029100147-novel.db --to ~/download --json
 uv run websync --provider gdrive rm 20261029100147-novel.db --json
@@ -513,6 +514,12 @@ uv run websync --provider gdrive rm 20261029100147-备份 --recursive --json
 退出码 2，不会悄悄回退成当前时间。`--to` 规则同 `[remote].dir`：非空、以 `/` 开头，
 不含 `..` 段、反斜杠或控制字符。目录归档与否由 `PushOutcome.archived` 标明，
 上传 JSON 也包含该字段，界面据此打印「已归档」而不是按文件名后缀猜测。
+
+目录上传加 `--merge` 时，把目录内容直接合并进 `--to` 指定目录：不套时间戳前缀，也不额外
+加源目录名一层；缺失的目标目录与子目录逐段创建。同名主文件与 `.sha256` 旁文件先删后传，
+目录内其他已有文件保留，因此可重复执行同一批上传而不产生重复条目。`--merge` 只接受目录，
+不能与 `--archive` 或 `--prefix` 同用；JSON 输出的 `name` 是相对源目录的路径（如
+`01_audio/a.opus`）。
 
 JSON 输出为行 JSON（每行一个对象）：
 

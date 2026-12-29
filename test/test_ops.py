@@ -369,6 +369,94 @@ def test_push_tree_keeps_relative_structure(config, sandbox: Sandbox) -> None:
     assert len(outcomes) == 2
 
 
+def test_push_tree_merge_uploads_into_exact_target_and_replaces_files(config, sandbox: Sandbox) -> None:
+    folder = sandbox.db_dir / "run"
+    (folder / "01_audio" / "nested").mkdir(parents=True)
+    (folder / "01_audio" / "a.opus").write_text("A1", encoding="utf-8")
+    (folder / "01_audio" / "nested" / "b.txt").write_text("B", encoding="utf-8")
+    (folder / "provenance.json").write_text('{"v":1}', encoding="utf-8")
+    target = "/我的项目/book/zh-Hans/tts-single/prod-20261226_run1"
+    (sandbox.remote / target.lstrip("/") / "02_video").mkdir(parents=True)
+    (sandbox.remote / target.lstrip("/") / "02_video" / "existing.mp4").write_bytes(b"old")
+
+    outcomes = ops.push_tree(
+        config,
+        _toolset(config),
+        folder,
+        target,
+        merge=True,
+        verify_attempts=1,
+        verify_delay=0,
+    )
+
+    root = sandbox.remote / target.lstrip("/")
+    assert not (sandbox.remote / f"{PREFIX}-run").exists()
+    assert (root / "01_audio" / "a.opus").read_text(encoding="utf-8") == "A1"
+    assert (root / "01_audio" / "nested" / "b.txt").read_text(encoding="utf-8") == "B"
+    assert (root / "provenance.json").read_text(encoding="utf-8") == '{"v":1}'
+    assert (root / "02_video" / "existing.mp4").read_bytes() == b"old"
+    assert {outcome.name for outcome in outcomes} == {
+        "01_audio/a.opus", "01_audio/nested/b.txt", "provenance.json",
+    }
+
+    # 第二次合并只带新包与更新后的 provenance：旧音频保留，同名文件替换。
+    folder2 = sandbox.db_dir / "run2"
+    (folder2 / "02_video").mkdir(parents=True)
+    (folder2 / "02_video" / "final.mp4").write_bytes(b"video")
+    (folder2 / "provenance.json").write_text('{"v":2,"packages":["audio","video"]}', encoding="utf-8")
+    ops.push_tree(
+        config,
+        _toolset(config),
+        folder2,
+        target,
+        merge=True,
+        verify_attempts=1,
+        verify_delay=0,
+    )
+
+    assert (root / "01_audio" / "a.opus").read_text(encoding="utf-8") == "A1"
+    assert (root / "02_video" / "final.mp4").read_bytes() == b"video"
+    assert (root / "provenance.json").read_text(encoding="utf-8") == '{"v":2,"packages":["audio","video"]}'
+    assert (root / "provenance.json.sha256").is_file()
+
+
+def test_push_tree_merge_retry_is_idempotent(config, sandbox: Sandbox) -> None:
+    folder = sandbox.db_dir / "run"
+    folder.mkdir()
+    (folder / "a.txt").write_text("same", encoding="utf-8")
+    target = "/项目/book/zh-Hans/tts-single/run1"
+
+    for _ in range(2):
+        ops.push_tree(
+            config,
+            _toolset(config),
+            folder,
+            target,
+            merge=True,
+            verify_attempts=1,
+            verify_delay=0,
+        )
+
+    root = sandbox.remote / target.lstrip("/")
+    files = sorted(path.name for path in root.iterdir())
+    assert files == ["a.txt", "a.txt.sha256"]
+    assert (root / "a.txt").read_text(encoding="utf-8") == "same"
+
+
+def test_push_tree_merge_rejects_archive_and_prefix(config, sandbox: Sandbox) -> None:
+    folder = sandbox.db_dir / "run"
+    folder.mkdir()
+    (folder / "a.txt").write_text("A", encoding="utf-8")
+
+    with pytest.raises(WebSyncError) as caught:
+        ops.push_tree(config, _toolset(config), folder, "/项目/run", merge=True, archive=True)
+    assert caught.value.kind == KIND_CONFIG
+
+    with pytest.raises(WebSyncError) as caught:
+        ops.push_tree(config, _toolset(config), folder, "/项目/run", merge=True, prefix=PREFIX)
+    assert caught.value.kind == KIND_CONFIG
+
+
 def test_pull_tree_rebuilds_directories(config, sandbox: Sandbox) -> None:
     remote_root = sandbox.remote / "旧备份"
     (remote_root / "子目录").mkdir(parents=True)

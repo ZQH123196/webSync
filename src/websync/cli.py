@@ -210,6 +210,11 @@ def upload(
     archive: Optional[bool] = typer.Option(
         None, "--archive/--no-archive", help="目录是否打包成 .tar；默认取配置"
     ),
+    merge: bool = typer.Option(
+        False,
+        "--merge",
+        help="目录内容直接合并到 --to 指定目录（不加时间戳前缀与源目录层；同名文件替换）",
+    ),
     as_json: bool = typer.Option(False, "--json", help="按行输出 JSON"),
 ) -> None:
     """上传本地文件或目录。SQLite 库自动导出快照。"""
@@ -228,8 +233,11 @@ def upload(
                 target_dir,
                 prefix=prefix,
                 archive=archive,
+                merge=merge,
             )
         else:
+            if merge:
+                raise WebSyncError(KIND_CONFIG, "--merge 只能用于目录上传")
             outcomes = [
                 ops.push(
                     loaded,

@@ -29,6 +29,7 @@ from .errors import (
 )
 from .naming import SHA256_SUFFIX, human_size, make_prefix, snapshot_name
 from .paths import cache_root, staging_dir
+from .safety import validate_logical_dir
 from .providers import (
     SCOPE_ALL,
     SCOPE_PULL,
@@ -341,28 +342,48 @@ class SyncClient:
         verify_attempts: int = VERIFY_ATTEMPTS,
         verify_delay: float = VERIFY_FIRST_DELAY,
         archived: bool = False,
+        replace: bool = False,
     ) -> PushOutcome:
-        """把一个准备好的文件传到远端：先传 sha256 旁文件，再传主文件，最后核对字节数。"""
+        """把一个准备好的文件传到远端：先传 sha256 旁文件，再传主文件，最后核对字节数。
+
+        ``replace=True`` 时先删除同名主文件与旁文件再上传（只用于 ``push_tree`` 的合并模式）。
+        """
         provider = self.provider
         sidecar_name = f"{name}{SHA256_SUFFIX}"
 
         if on_step:
             on_step(f"检查远端是否已有 {name}")
-        existing = remote.find(
-            provider.list_entries(
-                remote_dir,
-                cancel=cancel,
-                allow_missing=True,
-                include_sidecars=True,
-            ),
-            name,
+        entries = provider.list_entries(
+            remote_dir,
+            cancel=cancel,
+            allow_missing=True,
+            include_sidecars=True,
         )
-        if existing is not None:
+        existing = remote.find(entries, name)
+        existing_sidecar = remote.find(entries, sidecar_name)
+        if existing is not None and not replace:
             raise WebSyncError(
                 KIND_VERIFY,
                 f"远端已有同名文件：{name}",
                 problems=[provider.same_name_hint],
             )
+        if replace:
+            if existing is not None:
+                if existing.is_dir:
+                    raise WebSyncError(
+                        KIND_TRANSFER,
+                        f"远端同名目录挡住了文件上传：{remote.join(remote_dir, name)}",
+                    )
+                provider.delete(remote_dir, name, is_dir=False, recursive=False, cancel=cancel)
+            if existing_sidecar is not None:
+                if existing_sidecar.is_dir:
+                    raise WebSyncError(
+                        KIND_TRANSFER,
+                        f"远端同名目录挡住了校验文件上传：{remote.join(remote_dir, sidecar_name)}",
+                    )
+                provider.delete(
+                    remote_dir, sidecar_name, is_dir=False, recursive=False, cancel=cancel
+                )
 
         size = staged.stat().st_size
         digest = sha256_of(staged)
@@ -447,6 +468,42 @@ class SyncClient:
             # 暂存文件不复用：失败重做只要几秒，留着会白占 1.6 GB。
             _cleanup_staged(staged)
 
+    def _ensure_remote_dir(
+        self,
+        remote_dir: str,
+        *,
+        cancel: CancelToken | None = None,
+        listing_cache: dict[str, list[remote.RemoteEntry]] | None = None,
+    ) -> None:
+        """递归确保逻辑远端目录存在（已存在不改动，缺失逐段创建）。
+
+        ``listing_cache`` 在一次批量建目录（目录合并上传）内复用父目录列表结果，
+        避免为每个子目录从根重列一遍；非合并调用不传缓存，行为不变。
+        """
+        validate_logical_dir(remote_dir)
+        if remote_dir == "/":
+            return
+        provider = self.provider
+        current = "/"
+        for part in (item for item in remote_dir.split("/") if item):
+            entries = listing_cache.get(current) if listing_cache is not None else None
+            if entries is None:
+                entries = provider.list_entries(current, cancel=cancel, include_sidecars=True)
+                if listing_cache is not None:
+                    listing_cache[current] = entries
+            found = remote.find(entries, part)
+            if found is None:
+                provider.create_dir(current, part, cancel=cancel)
+                entries.append(remote.RemoteEntry(name=part, size=0, is_dir=True, mtime=0.0))
+                if listing_cache is not None:
+                    listing_cache[remote.join(current, part)] = []
+            elif not found.is_dir:
+                raise WebSyncError(
+                    KIND_TRANSFER,
+                    f"远端路径中同名文件挡住了目录：{remote.join(current, part)}",
+                )
+            current = remote.join(current, part)
+
     def push_tree(
         self,
         source: Path,
@@ -454,6 +511,7 @@ class SyncClient:
         *,
         prefix: str | None = None,
         archive: bool | None = None,
+        merge: bool = False,
         on_progress: PROGRESS_CALLBACK = None,
         on_step: STEP_CALLBACK = None,
         cancel: CancelToken | None = None,
@@ -464,12 +522,81 @@ class SyncClient:
 
         gdrive 默认打包为不压缩 ``.tar`` 并带 ``.sha256`` 旁文件；
         关闭归档或 quota 时逐文件上传，保留目录结构和文件名。
+        ``merge=True`` 时把目录内容直接合并到目标目录（不加时间戳前缀与源目录层），
+        同名文件先删后传；目录结构与远端其他文件保留。
         """
         target_dir = remote_dir or self.config.remote_dir
         source = source.expanduser()
         if not source.is_dir():
             raise WebSyncError(KIND_TRANSFER, f"本地目录不存在：{source}")
         provider = self.provider
+        if merge:
+            if archive is True:
+                raise WebSyncError(
+                    KIND_CONFIG,
+                    "--merge 不能与 --archive 同时使用",
+                    problems=["合并模式逐文件上传；去掉 --archive 或改用普通目录上传"],
+                )
+            if prefix is not None:
+                raise WebSyncError(
+                    KIND_CONFIG,
+                    "--merge 不接受 --prefix",
+                    problems=["合并模式直接使用 --to 作为目标目录，不加时间戳前缀"],
+                )
+            listing_cache: dict[str, list[remote.RemoteEntry]] = {}
+            self._ensure_remote_dir(
+                target_dir, cancel=cancel, listing_cache=listing_cache
+            )
+            for directory in sorted(path for path in source.rglob("*") if path.is_dir()):
+                relative_dir = directory.relative_to(source).as_posix()
+                self._ensure_remote_dir(
+                    remote.join(target_dir, relative_dir),
+                    cancel=cancel,
+                    listing_cache=listing_cache,
+                )
+            outcomes: list[PushOutcome] = []
+            for path in sorted(source.rglob("*")):
+                if cancel is not None and cancel.cancelled:
+                    raise Cancelled()
+                if not path.is_file():
+                    continue
+                relative = path.relative_to(source)
+                parent_rel = relative.parent.as_posix()
+                sub_dir = (
+                    remote.join(target_dir, parent_rel)
+                    if parent_rel and parent_rel != "."
+                    else target_dir
+                )
+                staged = self._stage_file(
+                    path,
+                    relative.as_posix(),
+                    on_step=on_step,
+                    cancel=cancel,
+                    announce_plain=False,
+                )
+                try:
+                    uploaded = self._upload_staged(
+                        staged,
+                        sub_dir,
+                        path.name,
+                        on_progress=on_progress,
+                        on_step=on_step,
+                        cancel=cancel,
+                        verify_attempts=verify_attempts,
+                        verify_delay=verify_delay,
+                        replace=True,
+                    )
+                    outcomes.append(
+                        PushOutcome(
+                            name=relative.as_posix(),
+                            size=uploaded.size,
+                            sha256=uploaded.sha256,
+                            archived=uploaded.archived,
+                        )
+                    )
+                finally:
+                    _cleanup_staged(staged)
+            return outcomes
         if archive is True and not provider.supports_archive:
             raise WebSyncError(
                 KIND_CONFIG,
@@ -920,6 +1047,7 @@ def push_tree(
     *,
     prefix: str | None = None,
     archive: bool | None = None,
+    merge: bool = False,
     on_progress: PROGRESS_CALLBACK = None,
     on_step: STEP_CALLBACK = None,
     cancel: CancelToken | None = None,
@@ -932,6 +1060,7 @@ def push_tree(
         remote_dir,
         prefix=prefix,
         archive=archive,
+        merge=merge,
         on_progress=on_progress,
         on_step=on_step,
         cancel=cancel,

@@ -55,6 +55,43 @@ def test_missing_config_exits_with_two(tmp_path: Path) -> None:
     assert "websync init" in result.output
 
 
+def test_upload_merge_uses_exact_target_and_json_names(config, sandbox: Sandbox) -> None:
+    folder = sandbox.db_dir / "run"
+    (folder / "01_audio").mkdir(parents=True)
+    (folder / "01_audio" / "a.txt").write_text("A", encoding="utf-8")
+
+    result = RUNNER.invoke(
+        app,
+        [
+            "-c", str(config.path), "upload", str(folder),
+            "--to", "/项目/book/zh-Hans/tts-single/run1",
+            "--no-archive", "--merge", "--json",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output.splitlines()[0])
+    assert payload["name"] == "01_audio/a.txt"
+    assert (sandbox.remote / "项目/book/zh-Hans/tts-single/run1/01_audio/a.txt").is_file()
+
+
+def test_upload_merge_rejects_file_and_archive(config, sandbox: Sandbox) -> None:
+    file_result = RUNNER.invoke(
+        app,
+        ["-c", str(config.path), "upload", str(sandbox.db_dir / "novel.db"), "--merge"],
+    )
+    assert file_result.exit_code == 2
+
+    folder = sandbox.db_dir / "run"
+    folder.mkdir()
+    (folder / "a.txt").write_text("A", encoding="utf-8")
+    archive_result = RUNNER.invoke(
+        app,
+        ["-c", str(config.path), "upload", str(folder), "--to", "/项目/run", "--archive", "--merge"],
+    )
+    assert archive_result.exit_code == 2
+
+
 def test_doctor_for_pull_ignores_missing_sqlite3(
     config, sandbox: Sandbox, monkeypatch
 ) -> None:
