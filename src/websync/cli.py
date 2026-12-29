@@ -22,6 +22,7 @@ from . import ops, remote
 from .errors import EXIT_OK, KIND_CONFIG, KIND_TRANSFER, WebSyncError
 from .guide import build_help_text
 from .naming import BEIJING, human_size
+from .safety import validate_logical_dir
 from .transfer import terminate_active_commands
 
 console = Console()
@@ -52,23 +53,6 @@ def _load_or_die(path: Optional[Path], provider: Optional[str] = None) -> config
 def _load_ctx(ctx: typer.Context) -> config_module.Config:
     payload = ctx.obj or {}
     return _load_or_die(payload.get("config"), payload.get("provider"))
-
-
-def _check_remote_dir(remote_dir: str) -> str:
-    if not remote_dir:
-        raise WebSyncError(KIND_CONFIG, "远端目录不能为空")
-    if any(ord(char) < 32 or ord(char) == 127 for char in remote_dir):
-        raise WebSyncError(KIND_CONFIG, f"远端目录不能包含控制字符：{remote_dir!r}")
-    if "\\" in remote_dir:
-        raise WebSyncError(KIND_CONFIG, f"远端目录不能包含反斜杠：{remote_dir}")
-    if not remote_dir.startswith("/"):
-        raise WebSyncError(
-            KIND_CONFIG,
-            f"远端目录必须以 / 开头：{remote_dir}",
-        )
-    if any(part == ".." for part in remote_dir.split("/")):
-        raise WebSyncError(KIND_CONFIG, f"远端目录不能包含 ..：{remote_dir}")
-    return remote_dir
 
 
 def _print_json(payload: dict) -> None:
@@ -233,7 +217,7 @@ def upload(
     toolset = ops.resolve_tools(loaded)
     source = local.expanduser()
     try:
-        target_dir = _check_remote_dir(loaded.remote_dir if to is None else to)
+        target_dir = validate_logical_dir(loaded.remote_dir if to is None else to)
         if not source.exists():
             raise WebSyncError(KIND_TRANSFER, f"本地路径不存在：{source}")
         if source.is_dir():

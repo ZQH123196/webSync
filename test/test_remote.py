@@ -7,6 +7,7 @@ import json
 import pytest
 
 from websync import remote
+from websync.providers.quark import parse_listing
 from websync.errors import KIND_VERIFY, WebSyncError
 
 pytestmark = [pytest.mark.fast]
@@ -20,7 +21,7 @@ def test_parse_stream_lines() -> None:
         ]
     )
 
-    files = remote.parse_listing(text)
+    files = parse_listing(text)
 
     assert [item.name for item in files] == ["20261029100147-novel.db", "readme.md"]
     assert files[0].size == 1713913856
@@ -40,7 +41,7 @@ def test_parse_envelope_form() -> None:
         ensure_ascii=False,
     )
 
-    entries = remote.parse_listing(text)
+    entries = parse_listing(text)
 
     assert [item.name for item in entries] == ["20261029100147-system.db", "子目录"]
     assert entries[1].is_dir is True
@@ -48,7 +49,7 @@ def test_parse_envelope_form() -> None:
 
 def test_parse_rejects_garbage() -> None:
     with pytest.raises(WebSyncError):
-        remote.parse_listing("这不是 JSON")
+        parse_listing("这不是 JSON")
 
 
 def test_sorted_entries_puts_directories_first_then_newest() -> None:
@@ -84,7 +85,7 @@ def test_parse_listing_skips_unsafe_remote_names(name: str) -> None:
         ]
     )
 
-    entries = remote.parse_listing(text)
+    entries = parse_listing(text)
 
     assert [entry.name for entry in entries] == ["合法.txt"]
 
@@ -101,7 +102,7 @@ def test_parse_listing_skips_invalid_entry_types_and_keeps_valid() -> None:
         }
     }
 
-    entries = remote.parse_listing(json.dumps(payload, ensure_ascii=False))
+    entries = parse_listing(json.dumps(payload, ensure_ascii=False))
 
     assert [entry.name for entry in entries] == ["ok.txt"]
 
@@ -109,21 +110,21 @@ def test_parse_listing_skips_invalid_entry_types_and_keeps_valid() -> None:
 def test_parse_listing_returns_empty_when_all_entries_unsafe() -> None:
     text = json.dumps({"file_name": "../evil", "size": 1}, ensure_ascii=False)
 
-    assert remote.parse_listing(text) == []
+    assert parse_listing(text) == []
 
 
 @pytest.mark.parametrize("name", ["a[1].txt", "x*y?.txt", "普通 文件.txt"])
 def test_parse_listing_allows_wildcard_filenames(name: str) -> None:
     text = json.dumps({"file_name": name, "size": 1}, ensure_ascii=False)
 
-    entries = remote.parse_listing(text)
+    entries = parse_listing(text)
 
     assert [entry.name for entry in entries] == [name]
 
 
 def test_parse_listing_rejects_malformed_json_as_verify_error() -> None:
     with pytest.raises(WebSyncError) as caught:
-        remote.parse_listing("这不是 JSON")
+        parse_listing("这不是 JSON")
 
     assert caught.value.kind == KIND_VERIFY
 

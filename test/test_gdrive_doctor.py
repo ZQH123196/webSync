@@ -7,6 +7,7 @@ import time
 import pytest
 
 from websync import ops
+from websync.tools import Toolset
 from websync.errors import KIND_TRANSFER, WebSyncError
 from websync.providers import gdrive as gdrive_module
 from websync.providers import rclone
@@ -188,3 +189,52 @@ def test_gdrive_run_raw_uses_explicit_timeout_code_not_message_text(
 
     assert caught.value.code == "custom_failure"
     assert caught.value.message == "命令超时：但这是另一个错误"
+
+
+def test_gdrive_doctor_check_order_and_names_stable(config, sandbox: Sandbox) -> None:
+    gconfig = write_gdrive_config(sandbox)
+
+    checks = ops.doctor(gconfig, ops.resolve_tools(gconfig))
+    gdrive_checks = [check for check in checks if check.name.startswith("rclone") or check.name == "远端目录"]
+
+    assert [check.name for check in gdrive_checks] == [
+        "rclone",
+        "rclone 版本",
+        "rclone 配置",
+        "rclone remote",
+        "远端目录",
+    ]
+    assert all(check.scope == "all" for check in gdrive_checks)
+    assert all(check.ok for check in gdrive_checks)
+
+
+def test_gdrive_provider_uses_only_given_toolset(
+    config, sandbox: Sandbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """GdriveProvider 只用传入 toolset；未探测到 rclone 时不再自行 detect 回退。"""
+    gconfig = write_gdrive_config(sandbox)
+    provider = ops.resolve_provider(gconfig, Toolset(kuake=None, goquark=None, sqlite3=None, rclone=None))
+
+    def forbidden_detect(*_args, **_kwargs):
+        raise AssertionError("Provider 不应自行探测工具")
+
+    monkeypatch.setattr("websync.tools.detect", forbidden_detect)
+
+    with pytest.raises(WebSyncError) as caught:
+        provider.list_entries("/")
+    assert caught.value.kind == "tool"
+
+    checks = provider.doctor()
+    assert _by_name(checks, "rclone").ok is False
+
+
+def test_tools_missing_guidance_points_to_repo_install_script() -> None:
+    empty = Toolset(kuake=None, goquark=None, sqlite3=None, rclone=None)
+
+    with pytest.raises(WebSyncError) as caught:
+        empty.require("kuake")
+
+    assert caught.value.kind == "tool"
+    assert caught.value.message == "找不到 kuake"
+    assert any("./install.sh" in item for item in caught.value.problems)
+    assert not any("docs/research/quark-relay" in item for item in caught.value.problems)

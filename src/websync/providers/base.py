@@ -36,7 +36,14 @@ class RemoteProvider(ABC):
 
     name: str = ""
     label: str = ""
+    display_label: str = ""
     supports_archive: bool = False
+    same_name_hint: str = "远端同名文件不会被覆盖，换一个时间戳前缀重来"
+
+    @property
+    def default_archive_dirs(self) -> bool:
+        """目录默认是否归档上传。由 Provider 自己决定，编排层不读配置细节。"""
+        return False
 
     @abstractmethod
     def list_entries(
@@ -118,10 +125,15 @@ class RemoteProvider(ABC):
         remote_dir: str,
         name: str,
         *,
+        is_dir: bool,
         recursive: bool = False,
         cancel: CancelToken | None = None,
     ) -> None:
-        """删除远端目录下的单个目标。目录删除需要显式 recursive。"""
+        """删除远端目录下的单个目标。
+
+        存在性与 ``is_dir``/递归判定由 :func:`websync.ops.delete_remote` 统一完成，
+        并把已知的 ``is_dir`` 交给 Provider 执行，避免 Provider 再次 ``stat``。
+        """
 
     @abstractmethod
     def doctor(self) -> list[Check]:

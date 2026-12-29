@@ -10,8 +10,9 @@ from pathlib import Path
 from .. import remote, tools
 from ..config import Config
 from ..errors import KIND_CONFIG, KIND_TOOL, KIND_TRANSFER, Cancelled, WebSyncError
-from ..remote import RemoteEntry, join as remote_join, validate_delete_name, validate_entry_name
-from ..tools import RCLONE, Tool, Toolset
+from ..remote import RemoteEntry, join as remote_join
+from ..safety import validate_delete_name, validate_entry_name
+from ..tools import Tool, Toolset
 from ..transfer import TRANSFER_TIMEOUT, CancelToken, CommandResult, run_command
 from .base import SCOPE_ALL, Check, ProgressCallback, RemoteProvider
 from .rclone import (
@@ -31,7 +32,6 @@ from .rclone import (
 
 LIST_TIMEOUT = 120.0
 META_TIMEOUT = 120.0
-VERSION_TIMEOUT = 15.0
 MISSING_DIR_RE = re.compile(
     r"directory not found|object not found|doesn'?t exist|no such file or directory",
     re.IGNORECASE,
@@ -41,7 +41,13 @@ MISSING_DIR_RE = re.compile(
 class GdriveProvider(RemoteProvider):
     name = "gdrive"
     label = "Google Drive"
+    display_label = "Google Drive（rclone）"
     supports_archive = True
+    same_name_hint = "远端同名文件不会被覆盖，换一个时间戳前缀重来"
+
+    @property
+    def default_archive_dirs(self) -> bool:
+        return self.settings.archive_dirs
 
     def __init__(self, config: Config, toolset: Toolset) -> None:
         self.config = config
@@ -51,7 +57,7 @@ class GdriveProvider(RemoteProvider):
     # ---------------- 基础 ----------------
 
     def _tool(self) -> Tool:
-        tool = self.toolset.rclone or tools.detect(RCLONE, self.settings.rclone_bin)
+        tool = self.toolset.rclone
         if tool is None:
             failure = RcloneFailure(
                 code=RCLONE_NOT_INSTALLED,
@@ -281,6 +287,7 @@ class GdriveProvider(RemoteProvider):
         remote_dir: str,
         name: str,
         *,
+        is_dir: bool,
         recursive: bool = False,
         cancel: CancelToken | None = None,
     ) -> None:
@@ -288,15 +295,7 @@ class GdriveProvider(RemoteProvider):
             validate_delete_name(name)
         except ValueError as exc:
             raise WebSyncError(KIND_CONFIG, str(exc)) from exc
-        entry = self.stat(remote_dir, name, cancel=cancel)
-        if entry is None:
-            raise WebSyncError(KIND_TRANSFER, f"远端不存在：{name}")
-        if entry.is_dir and not recursive:
-            raise WebSyncError(
-                KIND_CONFIG,
-                f"目标是目录，需要 --recursive：{name}",
-            )
-        action = "purge" if entry.is_dir else "deletefile"
+        action = "purge" if is_dir else "deletefile"
         logical = remote_join(remote_dir, name)
         target = logical_to_rclone(self.settings, logical)
         result = self._run_raw(
@@ -353,11 +352,16 @@ class GdriveProvider(RemoteProvider):
                 )
         return True, str(path), ""
 
-    def doctor(self) -> list[Check]:
-        config = self.config
-        settings = self.settings
-        checks: list[Check] = []
-        tool = self.toolset.rclone or tools.detect(RCLONE, settings.rclone_bin)
+    def _check_from_error(self, name: str, exc: WebSyncError) -> Check:
+        """把 Provider 操作异常转成 doctor 检查项，保留可执行指引。"""
+        hint = "\n".join(exc.problems)
+        detail = f"{exc.message}（{exc.code or exc.kind}）"
+        if exc.problems:
+            detail = f"{detail}；指引：{exc.problems[0]}"
+        return Check(name, False, detail, SCOPE_ALL, hint=hint)
+
+    def _doctor_tool(self) -> tuple[Tool | None, list[Check]]:
+        tool = self.toolset.rclone
         if tool is None:
             failure = RcloneFailure(
                 code=RCLONE_NOT_INSTALLED,
@@ -365,7 +369,7 @@ class GdriveProvider(RemoteProvider):
                 summary="未找到 rclone",
             )
             detail, hint = self._doctor_failure(failure)
-            checks.append(
+            return None, [
                 Check(
                     "rclone",
                     False,
@@ -374,125 +378,104 @@ class GdriveProvider(RemoteProvider):
                     SCOPE_ALL,
                     hint=hint,
                 )
-            )
-        else:
-            checks.append(Check("rclone", True, str(tool.path), SCOPE_ALL))
+            ]
+        return tool, [Check("rclone", True, str(tool.path), SCOPE_ALL)]
 
+    def _doctor_version(self, tool: Tool | None) -> Check:
         if tool is None:
-            checks.append(Check("rclone 版本", False, "缺 rclone，无法读取版本", SCOPE_ALL))
-        else:
-            version = tools.probe_version(tool)
-            checks.append(
-                Check(
-                    "rclone 版本",
-                    bool(version),
-                    f"{tool.path}" + (f"（{version}）" if version else "（未取到版本号）"),
-                    SCOPE_ALL,
-                )
+            return Check("rclone 版本", False, "缺 rclone，无法读取版本", SCOPE_ALL)
+        version = tools.probe_version(tool)
+        return Check(
+            "rclone 版本",
+            bool(version),
+            f"{tool.path}" + (f"（{version}）" if version else "（未取到版本号）"),
+            SCOPE_ALL,
+        )
+
+    def _doctor_remote(
+        self, tool: Tool | None, config_ok: bool
+    ) -> tuple[bool, Check]:
+        settings = self.settings
+        if tool is None or not config_ok:
+            return False, Check(
+                "rclone remote",
+                False,
+                "缺 rclone 或 rclone 配置，无法检查 remote；先修上面两项",
+                SCOPE_ALL,
             )
+        try:
+            result = self._run_raw(
+                "listremotes",
+                [],
+                include_transfer_flags=False,
+                timeout=META_TIMEOUT,
+                failure_message="读取 rclone remote 失败",
+            )
+        except Cancelled:
+            raise
+        except WebSyncError as exc:
+            return False, self._check_from_error("rclone remote", exc)
+        if result.returncode != 0:
+            raw = result.stderr or result.stdout
+            failure = classify_rclone_failure(raw, result.returncode)
+            assert failure is not None
+            detail, hint = self._doctor_failure(failure, result)
+            return False, Check("rclone remote", False, detail, SCOPE_ALL, hint=hint)
+        names = parse_listremotes(result.stdout)
+        if settings.remote_name not in names:
+            detail = (
+                f"remote {settings.remote_name} 不在 {settings.rclone_config} 中。"
+                f"先跑：rclone config --config {settings.rclone_config}；"
+                f"或 rclone config reconnect {settings.remote_name}: "
+                f"--config {settings.rclone_config}"
+            )
+            return False, Check(
+                "rclone remote",
+                False,
+                detail,
+                SCOPE_ALL,
+                hint=f"rclone config --config {settings.rclone_config}",
+            )
+        return True, Check(
+            "rclone remote",
+            True,
+            f"{settings.remote_name}（{settings.rclone_config}）",
+            SCOPE_ALL,
+        )
+
+    def _doctor_listing(self, remote_ok: bool) -> Check:
+        if not remote_ok:
+            return Check(
+                "远端目录",
+                False,
+                "rclone、配置或 remote 尚未就绪，无法验证远端目录",
+                SCOPE_ALL,
+            )
+        try:
+            entries = self.list_entries(self.config.remote_dir)
+        except WebSyncError as exc:
+            return self._check_from_error("远端目录", exc)
+        target = logical_to_rclone(self.settings, self.config.remote_dir)
+        return Check(
+            "远端目录",
+            True,
+            f"{target}，{len(entries)} 条",
+            SCOPE_ALL,
+        )
+
+    def doctor(self) -> list[Check]:
+        checks: list[Check] = []
+        tool, tool_checks = self._doctor_tool()
+        checks.extend(tool_checks)
+        checks.append(self._doctor_version(tool))
 
         config_ok, config_detail, config_hint = self._config_readable()
         checks.append(
             Check("rclone 配置", config_ok, config_detail, SCOPE_ALL, hint=config_hint)
         )
-
-        remote_ok = False
-        if tool is None or not config_ok:
-            checks.append(
-                Check(
-                    "rclone remote",
-                    False,
-                    "缺 rclone 或 rclone 配置，无法检查 remote；先修上面两项",
-                    SCOPE_ALL,
-                )
-            )
-        else:
-            try:
-                result = self._run_raw(
-                    "listremotes",
-                    [],
-                    include_transfer_flags=False,
-                    timeout=META_TIMEOUT,
-                    failure_message="读取 rclone remote 失败",
-                )
-            except Cancelled:
-                raise
-            except WebSyncError as exc:
-                hint = "\n".join(exc.problems)
-                detail = f"{exc.message}（{exc.code or exc.kind}）"
-                if exc.problems:
-                    detail = f"{detail}；指引：{exc.problems[0]}"
-                checks.append(
-                    Check("rclone remote", False, detail, SCOPE_ALL, hint=hint)
-                )
-            else:
-                if result.returncode != 0:
-                    raw = result.stderr or result.stdout
-                    failure = classify_rclone_failure(raw, result.returncode)
-                    assert failure is not None
-                    detail, hint = self._doctor_failure(failure, result)
-                    checks.append(
-                        Check("rclone remote", False, detail, SCOPE_ALL, hint=hint)
-                    )
-                else:
-                    names = parse_listremotes(result.stdout)
-                    if settings.remote_name not in names:
-                        detail = (
-                            f"remote {settings.remote_name} 不在 {settings.rclone_config} 中。"
-                            f"先跑：rclone config --config {settings.rclone_config}；"
-                            f"或 rclone config reconnect {settings.remote_name}: "
-                            f"--config {settings.rclone_config}"
-                        )
-                        checks.append(
-                            Check(
-                                "rclone remote",
-                                False,
-                                detail,
-                                SCOPE_ALL,
-                                hint=f"rclone config --config {settings.rclone_config}",
-                            )
-                        )
-                    else:
-                        remote_ok = True
-                        checks.append(
-                            Check(
-                                "rclone remote",
-                                True,
-                                f"{settings.remote_name}（{settings.rclone_config}）",
-                                SCOPE_ALL,
-                            )
-                        )
-
-        if not remote_ok:
-            checks.append(
-                Check(
-                    "远端目录",
-                    False,
-                    "rclone、配置或 remote 尚未就绪，无法验证远端目录",
-                    SCOPE_ALL,
-                )
-            )
-        else:
-            try:
-                entries = self.list_entries(config.remote_dir)
-            except WebSyncError as exc:
-                hint = "\n".join(exc.problems)
-                detail = f"{exc.message}（{exc.code or exc.kind}）"
-                if exc.problems:
-                    detail = f"{detail}；指引：{exc.problems[0]}"
-                checks.append(
-                    Check("远端目录", False, detail, SCOPE_ALL, hint=hint)
-                )
-            else:
-                target = logical_to_rclone(settings, config.remote_dir)
-                checks.append(
-                    Check(
-                        "远端目录",
-                        True,
-                        f"{target}，{len(entries)} 条",
-                        SCOPE_ALL,
-                    )
-                )
+        remote_ok, remote_check = self._doctor_remote(tool, config_ok)
+        checks.append(remote_check)
+        checks.append(self._doctor_listing(remote_ok))
         return checks
 
     def target_label(self, remote_dir: str) -> str:

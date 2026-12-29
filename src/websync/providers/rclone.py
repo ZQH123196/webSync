@@ -14,7 +14,8 @@ from typing import Sequence
 
 from ..config import GdriveConfig
 from ..errors import KIND_CONFIG, KIND_TOOL, KIND_TRANSFER, KIND_VERIFY, WebSyncError
-from ..remote import RemoteEntry, validate_entry_name
+from ..remote import RemoteEntry
+from ..safety import has_control_chars, has_dotdot_segment, validate_entry_name
 
 # 稳定错误码。与 WebSyncError.kind 正交：kind 决定退出码，code 说明具体原因。
 RCLONE_NOT_INSTALLED = "rclone_not_installed"
@@ -220,18 +221,18 @@ def logical_to_rclone(settings: GdriveConfig, logical_dir: str) -> str:
         ("root", settings.root),
         ("逻辑远端路径", logical_dir),
     ):
-        if any(ord(char) < 32 or ord(char) == 127 for char in value):
+        if has_control_chars(value):
             raise WebSyncError(
                 KIND_CONFIG,
                 f"远端路径{label}不能包含控制字符：{value!r}",
             )
     combined = "/".join(part for part in (subpath, settings.root, logical_dir) if part)
+    if has_dotdot_segment(combined, split_backslash=True):
+        raise WebSyncError(KIND_CONFIG, f"远端路径不能包含 ..：{logical_dir}")
     parts: list[str] = []
     for raw in combined.replace("\\", "/").split("/"):
         if raw in ("", "."):
             continue
-        if raw == "..":
-            raise WebSyncError(KIND_CONFIG, f"远端路径不能包含 ..：{logical_dir}")
         parts.append(raw)
     suffix = "/".join(parts)
     return f"{name}:{suffix}" if suffix else f"{name}:"

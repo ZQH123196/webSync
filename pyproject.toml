@@ -30,6 +30,7 @@ build-backend = "uv_build"
 [tool.pytest.ini_options]
 testpaths = ["test"]
 python_files = ["test_*.py"]
+pythonpath = ["src"]
 markers = [
     "fast: 快速测试（非 UI、单条目标上限 3s）",
     "slow: 慢测试（当前仅 Textual UI 测试，与 ui 同时标记，耗时较长）",

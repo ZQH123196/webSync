@@ -14,6 +14,7 @@ from websync import archive as archive_module
 from websync import config as config_module
 from websync import ops, remote
 from websync.providers import rclone
+from websync.providers.base import RemoteProvider
 from websync.errors import KIND_CONFIG, KIND_TRANSFER, KIND_VERIFY, WebSyncError
 from websync.transfer import Progress
 
@@ -494,6 +495,28 @@ def test_gdrive_delete_file_and_safe_name_validation(config, sandbox: Sandbox) -
     assert not (sandbox.remote / "a.txt").exists()
 
 
+def test_gdrive_delete_uses_single_listing_for_stat(
+    config, sandbox: Sandbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gconfig = write_gdrive_config(sandbox)
+    (sandbox.remote / "a.txt").write_text("A", encoding="utf-8")
+    provider = ops.resolve_provider(gconfig, _toolset(gconfig))
+    calls: list[str] = []
+    real_list_entries = provider.list_entries
+
+    def counting_list(*args, **kwargs):  # noqa: ANN002, ANN003
+        calls.append("list")
+        return real_list_entries(*args, **kwargs)
+
+    monkeypatch.setattr(provider, "list_entries", counting_list)
+    client = ops.SyncClient(provider, gconfig, _toolset(gconfig))
+
+    client.delete_remote("a.txt")
+
+    assert calls == ["list"]
+    assert not (sandbox.remote / "a.txt").exists()
+
+
 def test_gdrive_stat_reports_entry_and_missing(config, sandbox: Sandbox) -> None:
     gconfig = write_gdrive_config(sandbox)
     (sandbox.remote / "a.bin").write_bytes(b"12345")
@@ -591,15 +614,23 @@ def test_gdrive_pull_tree_rejects_unsafe_target_and_child_entries(
     assert caught.value.kind == KIND_VERIFY
     assert not inbox.exists()
 
-    monkeypatch.setattr(
-        ops,
-        "list_remote",
-        lambda *_args, **_kwargs: [remote.RemoteEntry("../evil.txt", 3)],
-    )
+    class BadListingProvider(RemoteProvider):
+        name = "in-memory"
+        label = "内存适配器"
+
+        def list_entries(self, remote_dir, *, cancel=None, allow_missing=False, include_sidecars=False):
+            return [remote.RemoteEntry("../evil.txt", 3)]
+
+        def create_dir(self, remote_dir, name, *, cancel=None): ...  # noqa: E704
+        def upload_file(self, local, remote_dir, name, *, on_progress=None, cancel=None): ...  # noqa: E704
+        def download_file(self, remote_dir, name, local_part, *, on_progress=None, cancel=None): ...  # noqa: E704
+        def delete(self, remote_dir, name, *, is_dir, recursive=False, cancel=None): ...  # noqa: E704
+        def doctor(self):  # noqa: E704
+            return []
+
+    client = ops.SyncClient(BadListingProvider(), gconfig, _toolset(gconfig))
     with pytest.raises(WebSyncError) as caught:
-        ops.pull_tree(
-            gconfig,
-            _toolset(gconfig),
+        client.pull_tree(
             remote.RemoteEntry("目录", 0, is_dir=True),
             inbox,
         )

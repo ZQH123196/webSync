@@ -60,7 +60,7 @@ class Toolset:
                 f"找不到 {name}",
                 problems=[
                     "先安装该工具，或在配置里写绝对路径",
-                    "安装脚本见 docs/research/quark-relay/install-tools.sh",
+                    "安装脚本见 ./install.sh",
                 ],
             )
         return tool
@@ -69,7 +69,7 @@ class Toolset:
 def search_dirs() -> list[Path]:
     """探测目录：项目 ``bin/`` → PATH 各项 → ``~/.local/bin``，保序去重。
 
-    项目 ``bin/`` 排最前：install-tools.sh 装在那里的就是本项目的工具，
+    项目 ``bin/`` 排最前：./install.sh 装在那里的就是本项目的工具，
     不该被 PATH 里某个同名旧副本顶掉。
     """
     dirs: list[Path] = [bin_dir()]

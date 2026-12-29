@@ -8,6 +8,8 @@ from pathlib import Path
 import pytest
 
 from websync import ops, remote
+from websync.providers.base import RemoteProvider
+from websync.providers.quark import goquark_cookies, kuake_env
 from websync.errors import KIND_CONFIG, KIND_TRANSFER, KIND_VERIFY, WebSyncError
 
 from .conftest import Sandbox
@@ -177,22 +179,30 @@ def test_list_snapshots_rejects_partial_listing(
     assert caught.value.kind == KIND_TRANSFER
 
 
-def test_wait_for_remote_retries_transient_list_errors(
-    config, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_wait_for_remote_retries_transient_list_errors(config) -> None:
+    """编排层只依赖 RemoteProvider 接口：注入内存适配器即可测重试。"""
     calls: list[int] = []
 
-    def flaky(tool, remote_dir, env=None, cancel=None):  # noqa: ANN001
-        calls.append(1)
-        if len(calls) < 3:
-            raise WebSyncError(KIND_TRANSFER, "临时失败")
-        return [remote.RemoteEntry(MAIN, 42)]
+    class FlakyProvider(RemoteProvider):
+        name = "in-memory"
+        label = "内存适配器"
 
-    monkeypatch.setattr(remote, "list_dir", flaky)
+        def list_entries(self, remote_dir, *, cancel=None, allow_missing=False, include_sidecars=False):
+            calls.append(1)
+            if len(calls) < 3:
+                raise WebSyncError(KIND_TRANSFER, "临时失败")
+            return [remote.RemoteEntry(MAIN, 42)]
 
-    size = ops._wait_for_remote(
-        config,
-        _toolset(config),
+        def create_dir(self, remote_dir, name, *, cancel=None): ...  # noqa: E704
+        def upload_file(self, local, remote_dir, name, *, on_progress=None, cancel=None): ...  # noqa: E704
+        def download_file(self, remote_dir, name, local_part, *, on_progress=None, cancel=None): ...  # noqa: E704
+        def delete(self, remote_dir, name, *, is_dir, recursive=False, cancel=None): ...  # noqa: E704
+        def doctor(self):  # noqa: E704
+            return []
+
+    client = ops.SyncClient(FlakyProvider(), config, _toolset(config))
+
+    size = client._wait_for_remote(
         MAIN,
         42,
         config.remote_dir,
@@ -298,13 +308,13 @@ def test_goquark_cookies_ignores_half_pair(config, sandbox: Sandbox) -> None:
         '{"session": {"cookies": {"__pus": "only-pus"}}}', encoding="utf-8"
     )
 
-    assert ops.goquark_cookies(config) == {}
+    assert goquark_cookies(config) == {}
 
 
 def test_goquark_cookies_survives_broken_shape(config, sandbox: Sandbox) -> None:
     config.goquark_config.write_text('{"session": "不是对象"}', encoding="utf-8")
 
-    assert ops.goquark_cookies(config) == {}
+    assert goquark_cookies(config) == {}
 
 
 def test_kuake_env_refuses_without_credentials(config, sandbox: Sandbox) -> None:
@@ -312,7 +322,7 @@ def test_kuake_env_refuses_without_credentials(config, sandbox: Sandbox) -> None
     config.goquark_config.unlink()
 
     with pytest.raises(WebSyncError) as caught:
-        ops.kuake_env(config)
+        kuake_env(config)
 
     assert caught.value.kind == KIND_CONFIG
     assert str(config.goquark_config) in " ".join(caught.value.problems)

@@ -15,6 +15,14 @@ from pathlib import Path
 
 import pytest
 
+# 仓库按源码布局运行；子进程（CLI/TUI 信号测试）同样要能 import websync。
+_SRC = Path(__file__).resolve().parents[1] / "src"
+_existing_pythonpath = os.environ.get("PYTHONPATH", "")
+if str(_SRC) not in _existing_pythonpath.split(os.pathsep):
+    os.environ["PYTHONPATH"] = (
+        f"{_SRC}{os.pathsep}{_existing_pythonpath}" if _existing_pythonpath else str(_SRC)
+    )
+
 from websync import config as config_module
 
 FAKES = Path(__file__).parent / "fakes"

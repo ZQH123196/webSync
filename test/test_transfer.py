@@ -85,14 +85,14 @@ REAL_SKIPPED_ENVELOPE = (
 
 
 def test_real_ok_envelope_passes_verification() -> None:
-    from websync.ops import require_upload_ok
+    from websync.providers.quark import require_upload_ok
 
     require_upload_ok(REAL_OK_ENVELOPE, 1713913856, "20261029100147-novel.db")
 
 
 def test_real_ok_envelope_with_wrong_size_is_rejected() -> None:
     from websync.errors import WebSyncError
-    from websync.ops import require_upload_ok
+    from websync.providers.quark import require_upload_ok
 
     with pytest.raises(WebSyncError):
         require_upload_ok(REAL_OK_ENVELOPE, 1, "20261029100147-novel.db")
@@ -100,7 +100,7 @@ def test_real_ok_envelope_with_wrong_size_is_rejected() -> None:
 
 def test_real_skipped_envelope_is_rejected_despite_success_true() -> None:
     from websync.errors import KIND_VERIFY, WebSyncError
-    from websync.ops import require_upload_ok
+    from websync.providers.quark import require_upload_ok
 
     with pytest.raises(WebSyncError) as caught:
         require_upload_ok(REAL_SKIPPED_ENVELOPE, 11108352, "20261029100147-system.db")

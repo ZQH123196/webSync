@@ -11,12 +11,14 @@ from .. import remote, tools
 from ..config import Config
 from ..errors import KIND_CONFIG, KIND_TOOL, KIND_TRANSFER, KIND_VERIFY, WebSyncError
 from ..paths import goquark_run_dir
-from ..remote import RemoteEntry, join as remote_join, validate_delete_name, validate_entry_name
-from ..tools import GOQUARK, KUAKE, Toolset
+from ..remote import RemoteEntry, join as remote_join
+from ..safety import validate_delete_name, validate_entry_name
+from ..tools import GOQUARK, KUAKE, Tool, Toolset
 from ..transfer import CancelToken, run_command
 from .base import SCOPE_ALL, SCOPE_PULL, Check, ProgressCallback, RemoteProvider
 
 REMOTE_TIMEOUT = 120.0
+LIST_TIMEOUT = 120.0
 
 
 # ---------------------------------------------------------------- 凭证
@@ -121,6 +123,114 @@ def goquark_env(config: Config) -> dict[str, str]:
     }
 
 
+# ---------------------------------------------------------------- 目录列表
+
+
+def _entries_from_payload(payload: object) -> list[RemoteEntry]:
+    if isinstance(payload, list):
+        entries: list[RemoteEntry] = []
+        for item in payload:
+            entries.extend(_entries_from_payload(item))
+        return entries
+    if not isinstance(payload, dict):
+        return []
+    if isinstance(payload.get("list"), list):
+        return _entries_from_payload(payload["list"])
+    if "data" in payload:
+        return _entries_from_payload(payload["data"])
+    if "file_name" in payload or "name" in payload:
+        raw_name = payload.get("file_name") if "file_name" in payload else payload.get("name")
+        if not isinstance(raw_name, str):
+            return []
+        try:
+            name = validate_entry_name(raw_name)
+        except ValueError:
+            return []
+    else:
+        return []
+    size = payload.get("size")
+    mtime = payload.get("mtime")
+    return [
+        RemoteEntry(
+            name=name,
+            size=size if isinstance(size, int) else 0,
+            is_dir=bool(payload.get("dir")),
+            mtime=float(mtime) if isinstance(mtime, (int, float)) else 0.0,
+        )
+    ]
+
+
+def parse_listing(stdout: str) -> list[RemoteEntry]:
+    """解析 ``kuake list`` 的输出。``--stream`` 是行 JSON，兼容整体信封。
+
+    列表一律走 ``kuake list --stream``。不用 ``goquark ls``：它只回 100 条，
+    且不报截断，静默丢数据。
+    """
+    text = stdout.strip()
+    if not text:
+        return []
+
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if len(lines) == 1:
+        try:
+            payload = json.loads(lines[0])
+        except json.JSONDecodeError as exc:
+            raise WebSyncError(
+                KIND_VERIFY,
+                "无法解析远端目录列表",
+                problems=[str(exc), text[:200]],
+            ) from exc
+        return _entries_from_payload(payload)
+
+    entries: list[RemoteEntry] = []
+    parsed_all = True
+    for line in lines:
+        try:
+            payload = json.loads(line)
+        except json.JSONDecodeError:
+            parsed_all = False
+            break
+        entries.extend(_entries_from_payload(payload))
+    if parsed_all:
+        return entries
+
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise WebSyncError(
+            KIND_VERIFY,
+            "无法解析远端目录列表",
+            problems=[str(exc), text[:200]],
+        ) from exc
+    return _entries_from_payload(payload)
+
+
+def list_dir(
+    tool: Tool,
+    remote_dir: str,
+    env: dict[str, str] | None = None,
+    cancel: CancelToken | None = None,
+) -> list[RemoteEntry]:
+    """读远端目录。
+
+    退出码非零一律报错。部分列表比没有列表更危险：预检、字节数核对、
+    校验文件存在性都建在它上面，少一条就会被当成「远端没有」。
+    """
+    result = run_command(
+        [str(tool.path), "list", remote_dir, "--stream"],
+        env=env,
+        timeout=LIST_TIMEOUT,
+        cancel=cancel,
+    )
+    if result.returncode != 0:
+        raise WebSyncError(
+            KIND_TRANSFER,
+            f"读取远端目录失败：{remote_dir}",
+            problems=[result.tail],
+        )
+    return parse_listing(result.stdout)
+
+
 # ---------------------------------------------------------------- 信封解析
 
 
@@ -182,6 +292,7 @@ class QuarkProvider(RemoteProvider):
     name = "quark"
     label = "夸克网盘"
     supports_archive = False
+    same_name_hint = "kuake 遇同名会静默跳过且不比对大小，换一个时间戳前缀重来"
 
     def __init__(self, config: Config, toolset: Toolset) -> None:
         self.config = config
@@ -198,7 +309,7 @@ class QuarkProvider(RemoteProvider):
         include_sidecars: bool = False,
     ) -> list[RemoteEntry]:
         kuake = self.toolset.require(KUAKE)
-        entries = remote.list_dir(
+        entries = list_dir(
             kuake, remote_dir, env=kuake_env(self.config), cancel=cancel
         )
         return remote.sorted_entries(entries, include_sidecars=include_sidecars)
@@ -292,6 +403,7 @@ class QuarkProvider(RemoteProvider):
         remote_dir: str,
         name: str,
         *,
+        is_dir: bool,
         recursive: bool = False,
         cancel: CancelToken | None = None,
     ) -> None:
@@ -352,7 +464,7 @@ class QuarkProvider(RemoteProvider):
             checks.append(Check("远端目录", False, "缺 kuake，无法列远端", SCOPE_ALL))
         else:
             try:
-                files = remote.list_dir(
+                files = list_dir(
                     self.toolset.kuake, config.remote_dir, env=kuake_env(config)
                 )
             except WebSyncError as exc:

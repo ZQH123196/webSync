@@ -110,6 +110,50 @@ def test_default_config_path_lives_inside_the_project(
     assert config_module.config_path() == home / "config" / "config.toml"
 
 
+@pytest.mark.parametrize(
+    ("raw_dir", "expected"),
+    [
+        (" /ok ", "/ok"),
+        ("\t/ok", "/ok"),
+        ("/ok", "/ok"),
+    ],
+)
+def test_config_remote_dir_keeps_tolerant_strip_semantics(
+    tmp_path: Path, raw_dir: str, expected: str
+) -> None:
+    """配置加载沿用先 strip 再校验的宽容语义。"""
+    escaped = raw_dir.replace("\\", "\\\\").replace("\t", "\\t")
+    text = MINIMAL.replace('dir = "/远端/db"', f'dir = "{escaped}"')
+    loaded = config_module.load(_write(tmp_path / "c.toml", text))
+
+    assert loaded.remote_dir == expected
+
+
+@pytest.mark.parametrize(
+    ("raw_dir", "fragment"),
+    [
+        ("/ok\x01", "不能包含控制字符"),
+        ("/a\\b", "不能包含反斜杠"),
+        ("no-slash", "必须以 / 开头"),
+        ("/a/../b", "不能包含 .."),
+        ("   ", "不能为空"),
+    ],
+)
+def test_config_remote_dir_rejects_problems_with_original_collected_text(
+    tmp_path: Path, raw_dir: str, fragment: str
+) -> None:
+    escaped = raw_dir.replace("\\", "\\\\").replace("\x01", "\\u0001")
+    text = MINIMAL.replace('dir = "/远端/db"', f'dir = "{escaped}"')
+
+    with pytest.raises(WebSyncError) as caught:
+        config_module.load(_write(tmp_path / "c.toml", text))
+
+    assert caught.value.kind == KIND_CONFIG
+    joined = "\n".join(caught.value.problems)
+    assert "[remote].dir" in joined
+    assert fragment in joined
+
+
 def test_relative_paths_follow_project_root_not_cwd(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

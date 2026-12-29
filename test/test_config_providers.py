@@ -277,3 +277,31 @@ def test_committed_config_matches_template() -> None:
     committed = Path(__file__).resolve().parents[1] / "config" / "config.toml"
 
     assert committed.read_text(encoding="utf-8") == config_module.CONFIG_TEMPLATE
+
+
+def test_provider_registry_matches_config_and_labels() -> None:
+    from websync.providers import PROVIDER_REGISTRY, provider_label
+
+    assert set(PROVIDER_REGISTRY) == set(config_module.SUPPORTED_PROVIDERS)
+    for name in config_module.SUPPORTED_PROVIDERS:
+        provider_class = PROVIDER_REGISTRY[name]
+        assert provider_class.name == name
+        assert provider_class.label
+        assert provider_label(name) == (provider_class.display_label or provider_class.label)
+
+
+def test_provider_label_keeps_existing_ui_text() -> None:
+    from websync.providers import provider_label
+
+    assert provider_label(config_module.PROVIDER_QUARK) == "夸克网盘"
+    assert provider_label(config_module.PROVIDER_GDRIVE) == "Google Drive（rclone）"
+    assert provider_label("unknown") == "unknown"
+
+
+def test_write_template_output_matches_committed_config(tmp_path: Path) -> None:
+    """websync init 写出的模板必须与仓库随附 config/config.toml 逐字一致。"""
+    committed = Path(__file__).resolve().parents[1] / "config" / "config.toml"
+    written = config_module.write_template(tmp_path / "config.toml")
+
+    assert written.read_text(encoding="utf-8") == committed.read_text(encoding="utf-8")
+    assert written.read_text(encoding="utf-8") == config_module.CONFIG_TEMPLATE

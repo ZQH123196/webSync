@@ -14,6 +14,11 @@ from pathlib import Path
 
 from .errors import KIND_CONFIG, WebSyncError
 from .paths import default_config_path, project_root
+from .safety import (
+    has_control_chars,
+    logical_dir_problems,
+    path_fragment_problems,
+)
 
 CONFIG_ENV = "WEBSYNC_CONFIG"
 
@@ -222,18 +227,6 @@ def _size_suffix(raw: str) -> bool:
     return True
 
 
-def _has_control(text: str) -> bool:
-    return any(ord(char) < 32 or ord(char) == 127 for char in text)
-
-
-def _check_path_fragment(raw: str, label: str, problems: list[str]) -> None:
-    """按 / 与反斜杠同时拆分，拒绝 .. 段与控制字符。"""
-    if _has_control(raw):
-        problems.append(f"{label} 不能包含控制字符")
-    if any(part == ".." for part in raw.replace("\\", "/").split("/")):
-        problems.append(f"{label} 不能包含 ..：{raw}")
-
-
 def _binary_setting(raw: str) -> str:
     """显式相对二进制路径按项目根解析；裸名留给 tools 探测 PATH。"""
     value = raw.strip()
@@ -242,23 +235,6 @@ def _binary_setting(raw: str) -> str:
     if "/" in value or "\\" in value:
         return str(_absolute(value))
     return value
-
-
-def _logical_remote_dir(raw: str, label: str, problems: list[str]) -> str:
-    trimmed = raw.strip()
-    if not trimmed:
-        problems.append(f"{label} 不能为空")
-        return ""
-    if _has_control(trimmed):
-        problems.append(f"{label} 不能包含控制字符")
-    if "\\" in trimmed:
-        problems.append(f"{label} 不能包含反斜杠：{trimmed}")
-    if not trimmed.startswith("/"):
-        problems.append(f"{label} 必须以 / 开头：{trimmed}")
-        return trimmed
-    if any(part == ".." for part in trimmed.split("/")):
-        problems.append(f"{label} 不能包含 ..：{trimmed}")
-    return trimmed
 
 
 def _parse_gdrive(raw: dict, problems: list[str]) -> GdriveConfig:
@@ -284,18 +260,18 @@ def _parse_gdrive(raw: dict, problems: list[str]) -> GdriveConfig:
         if (
             not name
             or any(char.isspace() for char in name)
-            or _has_control(name)
+            or has_control_chars(name)
             or name in (".", "..")
             or any(char in name for char in "/\\")
         ):
             problems.append(f"[providers.gdrive].remote 的 remote 名不合法：{remote}")
-        _check_path_fragment(
-            subpath, "[providers.gdrive].remote 子路径", problems
+        problems.extend(
+            path_fragment_problems(subpath, "[providers.gdrive].remote 子路径")
         )
 
     root_raw = _string(gdrive_table, "root", "[providers.gdrive].root", problems)
     root = DEFAULT_GDRIVE_ROOT if root_raw is None else root_raw
-    _check_path_fragment(root, "[providers.gdrive].root", problems)
+    problems.extend(path_fragment_problems(root, "[providers.gdrive].root"))
 
     rclone_bin_raw = _string(gdrive_table, "rclone_bin", "[providers.gdrive].rclone_bin", problems)
     rclone_bin = _binary_setting("" if rclone_bin_raw is None else rclone_bin_raw)
@@ -437,9 +413,8 @@ def load(path: Path | None = None, *, provider: str | None = None) -> Config:
             f"收到 {configured_provider!r}"
         )
 
-    remote_dir = _logical_remote_dir(
-        str(remote.get("dir", "")), "[remote].dir", problems
-    )
+    remote_dir = str(remote.get("dir", "")).strip()
+    problems.extend(logical_dir_problems(remote_dir, "[remote].dir"))
 
     db_dir_raw = str(local.get("db_dir", "")).strip()
     db_dir = _absolute(db_dir_raw) if db_dir_raw else None

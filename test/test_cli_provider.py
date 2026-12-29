@@ -210,6 +210,55 @@ def test_cli_errors_use_expected_exit_codes(config, sandbox: Sandbox) -> None:
     assert bad_provider.exit_code == 2
 
 
+@pytest.mark.parametrize(
+    "bad_to",
+    [" /ok", "\t/ok", "/ok\x1c", "/ok\n", " /a/../b", "/a/.."],
+)
+def test_cli_upload_to_rejects_untrimmed_and_unsafe_dirs(
+    config, sandbox: Sandbox, bad_to: str
+) -> None:
+    """upload --to 按原值严格校验：空白前缀、控制字符与 .. 都按配置错误退出。"""
+    gconfig = write_gdrive_config(sandbox)
+
+    result = RUNNER.invoke(
+        app,
+        [
+            "-c",
+            str(gconfig.path),
+            "upload",
+            str(sandbox.db_dir / "system.db"),
+            "--prefix",
+            PREFIX,
+            "--to",
+            bad_to,
+        ],
+    )
+
+    assert result.exit_code == 2, (bad_to, result.output)
+
+
+def test_cli_upload_to_accepts_strict_valid_path(config, sandbox: Sandbox) -> None:
+    gconfig = write_gdrive_config(sandbox)
+
+    result = RUNNER.invoke(
+        app,
+        [
+            "-c",
+            str(gconfig.path),
+            "upload",
+            str(sandbox.db_dir / "system.db"),
+            "--prefix",
+            PREFIX,
+            "--to",
+            "/ok",
+            "--json",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert (sandbox.remote / "ok" / f"{PREFIX}-system.db").is_file()
+
+
 def test_cli_invalid_provider_in_config_exits_two(tmp_path: Path, sandbox: Sandbox) -> None:
     gconfig = write_gdrive_config(sandbox)
     text = gconfig.path.read_text(encoding="utf-8").replace(

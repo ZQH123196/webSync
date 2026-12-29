@@ -15,6 +15,7 @@ from pathlib import Path, PurePosixPath
 
 from .errors import KIND_TRANSFER, KIND_VERIFY, WebSyncError
 from .naming import parse_snapshot
+from .safety import has_control_chars, has_dotdot_segment
 
 
 def archive_dir_name(remote_name: str) -> str | None:
@@ -32,15 +33,11 @@ def archive_dir_name(remote_name: str) -> str | None:
     return remote_name[: -len(".tar")]
 
 
-def _has_control(text: str) -> bool:
-    return any(ord(char) < 32 or ord(char) == 127 for char in text)
-
-
 def _sorted_members(source: Path) -> list[tuple[Path, PurePosixPath]]:
     members: list[tuple[Path, PurePosixPath]] = []
     for path in source.rglob("*"):
         relative = PurePosixPath(*path.relative_to(source).parts)
-        if any(_has_control(part) for part in relative.parts):
+        if any(has_control_chars(part) for part in relative.parts):
             raise WebSyncError(
                 KIND_TRANSFER,
                 f"本地名称包含控制字符，拒绝打包：{relative.as_posix()!r}",
@@ -96,14 +93,14 @@ def _safe_member_path(member: tarfile.TarInfo, root: Path) -> Path:
     name = member.name
     if not name:
         raise WebSyncError(KIND_VERIFY, "归档成员名为空")
-    if any(ord(char) < 32 or ord(char) == 127 for char in name):
+    if has_control_chars(name):
         raise WebSyncError(KIND_VERIFY, f"归档成员名包含控制字符：{name!r}")
     normalized = name.replace("\\", "/")
     pure = PurePosixPath(normalized)
     if pure.is_absolute() or normalized.startswith("/"):
         raise WebSyncError(KIND_VERIFY, f"归档包含绝对路径：{name}")
     parts = [part for part in pure.parts if part not in (".", "")]
-    if not parts or any(part == ".." for part in parts):
+    if not parts or has_dotdot_segment(normalized):
         raise WebSyncError(KIND_VERIFY, f"归档包含非法路径：{name}")
     if member.issym() or member.islnk():
         raise WebSyncError(KIND_VERIFY, f"归档包含符号链接：{name}")

@@ -3,7 +3,7 @@
 两类路径，来源不同：
 
 - 配置跟着项目走：``<项目>/config/config.toml``。
-- 外部二进制跟着项目走：``<项目>/bin/``，由 install-tools.sh 安装。
+- 外部二进制跟着项目走：``<项目>/bin/``，由 ./install.sh 安装。
 - 缓存不跟着项目走：暂存、日志、goquark 运行目录都在
   ``$XDG_CACHE_HOME/websync``（默认 ``~/.cache/websync``）。
 
@@ -43,7 +43,7 @@ def default_config_path() -> Path:
 
 
 def bin_dir() -> Path:
-    """项目自带的二进制目录，由 install-tools.sh 安装。"""
+    """项目自带的二进制目录，由 ./install.sh 安装。"""
     return project_root() / "bin"
 
 

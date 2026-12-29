@@ -73,7 +73,7 @@ def test_missing_tool_returns_none(tmp_path: Path, monkeypatch: pytest.MonkeyPat
 
 
 def test_project_bin_wins_over_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """install-tools.sh 装在项目 bin 里，不该被 PATH 里的同名旧副本顶掉。"""
+    """./install.sh 装在项目 bin 里，不该被 PATH 里的同名旧副本顶掉。"""
     project = tmp_path / "app"
     bundled = project / "bin" / "kuake"
     bundled.parent.mkdir(parents=True)
