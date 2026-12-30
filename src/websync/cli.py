@@ -21,7 +21,7 @@ from . import config as config_module
 from . import ops, remote
 from .errors import EXIT_OK, KIND_CONFIG, KIND_TRANSFER, WebSyncError
 from .guide import build_help_text
-from .naming import BEIJING, human_size
+from .naming import BEIJING, human_size, make_prefix, snapshot_name
 from .safety import validate_logical_dir
 from .transfer import terminate_active_commands
 
@@ -36,10 +36,14 @@ app = typer.Typer(
 )
 
 
-def _fail(exc: WebSyncError) -> None:
-    err_console.print(f"[red]{exc.message}")
+def _print_error(exc: WebSyncError) -> None:
+    err_console.print(f"[red]{exc.message}", soft_wrap=True)
     for problem in exc.problems:
-        err_console.print(f"  - {problem}")
+        err_console.print(f"  - {problem}", soft_wrap=True)
+
+
+def _fail(exc: WebSyncError) -> None:
+    _print_error(exc)
     raise typer.Exit(exc.exit_code) from exc
 
 
@@ -204,7 +208,7 @@ def ls(
 @app.command()
 def upload(
     ctx: typer.Context,
-    local: Path = typer.Argument(..., help="本地文件或目录"),
+    local: list[Path] = typer.Argument(..., help="本地文件或目录，可传多个共享同一批次前缀"),
     to: Optional[str] = typer.Option(None, "--to", help="远端目标目录，默认配置的 remote.dir"),
     prefix: Optional[str] = typer.Option(None, "--prefix", help="14 位北京时间戳前缀"),
     archive: Optional[bool] = typer.Option(
@@ -217,53 +221,83 @@ def upload(
     ),
     as_json: bool = typer.Option(False, "--json", help="按行输出 JSON"),
 ) -> None:
-    """上传本地文件或目录。SQLite 库自动导出快照。"""
+    """上传本地文件或目录。SQLite 库自动导出快照；多路径共享同一批次前缀。"""
     loaded = _load_ctx(ctx)
     toolset = ops.resolve_tools(loaded)
-    source = local.expanduser()
+    sources = [item.expanduser() for item in local]
+    batch = len(sources) > 1
     try:
         target_dir = validate_logical_dir(loaded.remote_dir if to is None else to)
-        if not source.exists():
-            raise WebSyncError(KIND_TRANSFER, f"本地路径不存在：{source}")
-        if source.is_dir():
-            outcomes = ops.push_tree(
-                loaded,
-                toolset,
-                source,
-                target_dir,
-                prefix=prefix,
-                archive=archive,
-                merge=merge,
-            )
-        else:
-            if merge:
-                raise WebSyncError(KIND_CONFIG, "--merge 只能用于目录上传")
-            outcomes = [
-                ops.push(
+        if batch and prefix is not None:
+            try:
+                snapshot_name(prefix, "probe")
+            except ValueError as exc:
+                raise WebSyncError(KIND_CONFIG, str(exc)) from exc
+    except WebSyncError as exc:
+        _fail(exc)
+    batch_prefix = prefix
+    if batch and batch_prefix is None:
+        batch_prefix = make_prefix()
+
+    failures: list[tuple[Path, WebSyncError]] = []
+    succeeded: list[str] = []
+    for source in sources:
+        try:
+            if not source.exists():
+                raise WebSyncError(KIND_TRANSFER, f"本地路径不存在：{source}")
+            if source.is_dir():
+                outcomes = ops.push_tree(
                     loaded,
                     toolset,
                     source,
                     target_dir,
-                    prefix=prefix,
+                    prefix=batch_prefix,
+                    archive=archive,
+                    merge=merge,
                 )
-            ]
-    except WebSyncError as exc:
-        _fail(exc)
-    for outcome in outcomes:
-        if as_json:
-            _print_json(
-                {
-                    "name": outcome.name,
-                    "size": outcome.size,
-                    "sha256": outcome.sha256,
-                    "archived": outcome.archived,
-                }
-            )
-        else:
-            console.print(
-                f"已上传 {outcome.name}  {human_size(outcome.size)}  "
-                f"sha256 {outcome.sha256[:12]}…"
-            )
+            else:
+                if merge:
+                    raise WebSyncError(KIND_CONFIG, "--merge 只能用于目录上传")
+                outcomes = [
+                    ops.push(
+                        loaded,
+                        toolset,
+                        source,
+                        target_dir,
+                        prefix=batch_prefix,
+                    )
+                ]
+        except WebSyncError as exc:
+            if not batch:
+                _fail(exc)
+            _print_error(exc)
+            err_console.print(f"[red]失败路径：{source}", soft_wrap=True)
+            failures.append((source, exc))
+            continue
+        for outcome in outcomes:
+            succeeded.append(outcome.name)
+            if as_json:
+                _print_json(
+                    {
+                        "name": outcome.name,
+                        "size": outcome.size,
+                        "sha256": outcome.sha256,
+                        "archived": outcome.archived,
+                    }
+                )
+            else:
+                console.print(
+                    f"已上传 {outcome.name}  {human_size(outcome.size)}  "
+                    f"sha256 {outcome.sha256[:12]}…"
+                )
+
+    if failures:
+        names = "、".join(succeeded) if succeeded else "无"
+        err_console.print(
+            f"[red]{len(failures)} 个路径上传失败；已成功 {len(succeeded)} 项：{names}",
+            soft_wrap=True,
+        )
+        raise typer.Exit(failures[0][1].exit_code)
 
 
 @app.command()
@@ -345,6 +379,9 @@ def rm(
     ctx: typer.Context,
     remote_name: str = typer.Argument(..., help="远端条目名"),
     recursive: bool = typer.Option(False, "--recursive", help="删除目录时必须显式指定"),
+    keep_sidecar: bool = typer.Option(
+        False, "--keep-sidecar", help="只删主文件，保留同名 .sha256 校验旁文件"
+    ),
     as_json: bool = typer.Option(False, "--json", help="输出 JSON 对象"),
 ) -> None:
     """删除当前远端目录下的单个目标，拒绝路径逃逸与通配符。"""
@@ -352,7 +389,13 @@ def rm(
     toolset = ops.resolve_tools(loaded)
     try:
         remote.validate_delete_name(remote_name)
-        ops.delete_remote(loaded, toolset, remote_name, recursive=recursive)
+        sidecar_deleted = ops.delete_remote(
+            loaded,
+            toolset,
+            remote_name,
+            recursive=recursive,
+            keep_sidecar=keep_sidecar,
+        )
     except ValueError as exc:
         _fail(WebSyncError(KIND_CONFIG, str(exc)))
     except WebSyncError as exc:
@@ -363,10 +406,12 @@ def rm(
                 "name": remote_name,
                 "deleted": True,
                 "recursive": recursive,
+                "sidecar_deleted": sidecar_deleted,
             }
         )
     else:
-        console.print(f"已删除 {remote_name}")
+        suffix = f"（连同校验旁文件 {remote_name}.sha256）" if sidecar_deleted else ""
+        console.print(f"已删除 {remote_name}{suffix}")
 
 
 class _CliSignal(BaseException):

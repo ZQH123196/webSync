@@ -654,3 +654,149 @@ def test_pull_named_directory_walks_pull_tree(config, sandbox: Sandbox) -> None:
     assert len(outcomes) == 2
     assert (inbox / "旧备份" / "a.txt").read_text(encoding="utf-8") == "A"
     assert (inbox / "旧备份" / "子目录" / "b.txt").read_text(encoding="utf-8") == "B"
+
+
+def test_quark_archive_flag_roundtrip_and_default_false(config, sandbox: Sandbox) -> None:
+    folder = sandbox.db_dir / "备份"
+    (folder / "子目录").mkdir(parents=True)
+    (folder / "a.txt").write_text("A", encoding="utf-8")
+    (folder / "子目录" / "b.txt").write_text("B", encoding="utf-8")
+    toolset = _toolset(config)
+
+    per_file = ops.push_tree(
+        config, toolset, folder, prefix=PREFIX, verify_attempts=1, verify_delay=0
+    )
+    assert all(outcome.archived is False for outcome in per_file)
+    assert not (sandbox.remote / f"{PREFIX}-备份.tar").exists()
+    assert (sandbox.remote / f"{PREFIX}-备份" / "a.txt").is_file()
+
+    archive_prefix = "20260101000001"
+    archived = ops.push_tree(
+        config,
+        toolset,
+        folder,
+        prefix=archive_prefix,
+        archive=True,
+        verify_attempts=1,
+        verify_delay=0,
+    )
+    archive_name = f"{archive_prefix}-备份.tar"
+    assert [outcome.name for outcome in archived] == [archive_name]
+    assert archived[0].archived is True
+    assert (sandbox.remote / archive_name).is_file()
+    assert (sandbox.remote / f"{archive_name}.sha256").is_file()
+
+    inbox = sandbox.root / "archive-inbox"
+    pulled = ops.pull_named(config, toolset, archive_name, inbox)
+    assert pulled[0].extracted is True
+    assert pulled[0].sha256_verified is True
+    assert (pulled[0].path / "a.txt").read_text(encoding="utf-8") == "A"
+    assert (pulled[0].path / "子目录" / "b.txt").read_text(encoding="utf-8") == "B"
+
+
+def test_quark_archive_dirs_config_enables_archive_by_default(
+    config, sandbox: Sandbox
+) -> None:
+    from websync import config as config_module
+
+    config.path.write_text(
+        config.path.read_text(encoding="utf-8")
+        + "\n[providers.quark]\narchive_dirs = true\n",
+        encoding="utf-8",
+    )
+    loaded = config_module.load(config.path)
+    folder = sandbox.db_dir / "备份"
+    folder.mkdir()
+    (folder / "a.txt").write_text("A", encoding="utf-8")
+
+    outcomes = ops.push_tree(
+        loaded,
+        _toolset(loaded),
+        folder,
+        prefix=PREFIX,
+        verify_attempts=1,
+        verify_delay=0,
+    )
+
+    assert [outcome.name for outcome in outcomes] == [f"{PREFIX}-备份.tar"]
+    assert outcomes[0].archived is True
+
+    overridden = ops.push_tree(
+        loaded,
+        _toolset(loaded),
+        folder,
+        prefix="20260101000002",
+        archive=False,
+        verify_attempts=1,
+        verify_delay=0,
+    )
+    assert all(outcome.archived is False for outcome in overridden)
+    assert (sandbox.remote / "20260101000002-备份" / "a.txt").is_file()
+
+
+def test_delete_remote_file_removes_matching_sidecar_only(
+    config, sandbox: Sandbox
+) -> None:
+    target = sandbox.remote / MAIN
+    sidecar = sandbox.remote / f"{MAIN}.sha256"
+    other = sandbox.remote / "20260101000000-other.db"
+    other_sidecar = sandbox.remote / f"{other.name}.sha256"
+    target.write_text("main", encoding="utf-8")
+    sidecar.write_text("digest  x\n", encoding="utf-8")
+    other.write_text("other", encoding="utf-8")
+    other_sidecar.write_text("digest  y\n", encoding="utf-8")
+
+    deleted = ops.delete_remote(config, _toolset(config), MAIN)
+
+    assert deleted is True
+    assert not target.exists()
+    assert not sidecar.exists()
+    assert other.is_file()
+    assert other_sidecar.is_file()
+
+
+def test_delete_remote_keep_sidecar_preserves_matching_sidecar(
+    config, sandbox: Sandbox
+) -> None:
+    (sandbox.remote / "a.txt").write_text("A", encoding="utf-8")
+    sidecar = sandbox.remote / "a.txt.sha256"
+    sidecar.write_text("digest  x\n", encoding="utf-8")
+
+    deleted = ops.delete_remote(
+        config, _toolset(config), "a.txt", keep_sidecar=True
+    )
+
+    assert deleted is False
+    assert not (sandbox.remote / "a.txt").exists()
+    assert sidecar.is_file()
+
+
+def test_delete_remote_sha256_target_does_not_cascade(config, sandbox: Sandbox) -> None:
+    target = sandbox.remote / f"{MAIN}.sha256"
+    nested = sandbox.remote / f"{MAIN}.sha256.sha256"
+    target.write_text("digest  x\n", encoding="utf-8")
+    nested.write_text("nested\n", encoding="utf-8")
+
+    deleted = ops.delete_remote(config, _toolset(config), target.name)
+
+    assert deleted is False
+    assert not target.exists()
+    assert nested.is_file()
+
+
+def test_delete_remote_directory_does_not_clean_parent_sidecar(
+    config, sandbox: Sandbox
+) -> None:
+    folder = sandbox.remote / "旧备份"
+    folder.mkdir()
+    (folder / "a.txt").write_text("A", encoding="utf-8")
+    sidecar = sandbox.remote / "旧备份.sha256"
+    sidecar.write_text("digest  x\n", encoding="utf-8")
+
+    deleted = ops.delete_remote(
+        config, _toolset(config), "旧备份", recursive=True
+    )
+
+    assert deleted is False
+    assert not folder.exists()
+    assert sidecar.is_file()

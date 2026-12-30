@@ -245,7 +245,9 @@ unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY no_proxy
 
 ### 6. 目录归档模式
 
-gdrive 默认 `archive_dirs = true`。目录上传时：
+`gdrive` 默认 `[providers.gdrive].archive_dirs = true`；
+`quark` 默认 `[providers.quark].archive_dirs = false`，向后兼容既有逐文件目录习惯。
+任一 Provider 开启归档后，目录上传时：
 
 1. 在暂存目录打包成**不压缩** `.tar`。
 2. 成员按相对路径排序，只含普通文件与目录，不带绝对路径与 `..`，跳过符号链接与特殊文件。
@@ -268,8 +270,8 @@ gdrive 默认 `archive_dirs = true`。目录上传时：
 
 | 模式 | 适合 | 限制 |
 |---|---|---|
-| 归档 `.tar`（默认） | Colab 大包、大量小文件、减少远端对象数 | 不压缩；需要暂存与本地解包空间；不含符号链接 |
-| 逐文件（`archive_dirs = false`） | 可以按文件续传、远端可单看单下 | 远端对象多，列目录与大包耗时更高 |
+| 归档 `.tar`（gdrive 默认；quark 配置开启后） | Colab 大包、大量小文件、减少远端对象数 | 不压缩；需要暂存与本地解包空间；不含符号链接 |
+| 逐文件（`archive_dirs = false`；quark 默认） | 可以按文件续传、远端可单看单下 | 远端对象多，列目录与大包耗时更高 |
 
 ### 7. 实战命令
 
@@ -282,6 +284,8 @@ export https_proxy=http://127.0.0.1:10808
 ./start_webSync.sh --provider gdrive doctor
 ./start_webSync.sh --provider gdrive upload ../../server/db/database/novel.db
 ./start_webSync.sh --provider gdrive upload ../../server/db/database/备份目录
+# 多路径共享同一批次前缀（适合成对备份 novel.db + system.db）
+./start_webSync.sh --provider quark upload ../../server/db/database/novel.db ../../server/db/database/system.db --json
 ```
 
 AutoDL（拉库）：
@@ -340,6 +344,7 @@ Colab（直接跑非交互命令）：
 |---|---|
 | `[remote].provider` | 默认 `quark`；可为 `gdrive` |
 | `[remote].dir` | 逻辑远端中转目录，两种 Provider 都用 `/...` 风格 |
+| `[providers.quark].archive_dirs` | 夸克目录上传是否默认打包 `.tar`，默认 `false`（逐文件）；可用 `--archive` 临时开启 |
 | `[local].db_dir` | 上传目录，只有推库的机器要填 |
 | `[local].download_dir` | 下载目录，默认 `~/download` |
 | `[tools].kuake_bin` / `goquark_bin` | 留空自动探测；写绝对路径，或含路径分隔符的相对路径（按项目根解析）；裸名按探测目录/PATH |
@@ -414,7 +419,7 @@ uv run websync                         # 默认 provider
 当前操作的窗口边框高亮，标题里写着这个窗口的路径。
 
 底部两行：上行写当前选中项按键后会发生什么，下行写 Provider、上传目录与下载目录。
-选中 SQLite 文件时，上行会写明要导出快照；gdrive 选中目录时会写明归档模式。
+选中 SQLite 文件时，上行会写明要导出快照；选中目录时会按当前 Provider 与归档开关写明归档或逐文件模式。
 
 | 按键 | 动作 |
 |---|---|
@@ -432,7 +437,7 @@ uv run websync                         # 默认 provider
 | `q` | 退出 |
 
 上传永远取本地窗口的选中项，下载永远取远端窗口的选中项。
-选中目录就整个传，目录结构照搬；gdrive 默认打包成 `.tar`。
+选中目录就整个传，目录结构照搬；gdrive 默认打包成 `.tar`，quark 默认逐文件上传（可在配置或命令行开启归档）。
 
 ### 导出 db 没有单独命令
 
@@ -479,10 +484,10 @@ uv run websync init [--force]              # 写出配置模板
 uv run websync steps                       # 当前 Provider 的操作步骤
 uv run websync doctor [--for all|push|pull] [--json]
 uv run websync ls [--json] [--keep N]
-uv run websync upload <local> [--to /远端目录] [--prefix 14位] [--archive/--no-archive] [--merge] [--json]
+uv run websync upload <local> [<local> ...] [--to /远端目录] [--prefix 14位] [--archive/--no-archive] [--merge] [--json]
 uv run websync download <remote-name> [--to 本地目录] [--json]
 uv run websync stat <remote-name> [--json]
-uv run websync rm <remote-name> [--recursive] [--json]
+uv run websync rm <remote-name> [--recursive] [--keep-sidecar] [--json]
 ```
 
 示例：
@@ -490,11 +495,13 @@ uv run websync rm <remote-name> [--recursive] [--json]
 ```bash
 uv run websync --provider gdrive ls --json --keep 5
 uv run websync --provider gdrive upload ./novel.db --to /我的项目/db --prefix 20261029100147 --json
+uv run websync --provider quark upload ./novel.db ./system.db --to /我的项目/db --json
 uv run websync --provider gdrive upload ./备份目录 --no-archive
 uv run websync --provider quark upload ./run --to /项目/book/zh-Hans/tts-single/prod_run1 --no-archive --merge --json
 uv run websync --provider gdrive stat 20261029100147-novel.db --json
 uv run websync --provider gdrive download 20261029100147-novel.db --to ~/download --json
 uv run websync --provider gdrive rm 20261029100147-novel.db --json
+uv run websync --provider gdrive rm 20261029100147-novel.db --keep-sidecar --json
 uv run websync --provider gdrive rm 20261029100147-备份 --recursive --json
 ```
 
@@ -509,8 +516,15 @@ uv run websync --provider gdrive rm 20261029100147-备份 --recursive --json
    夸克目录递归删除直接执行 `kuake delete <远端路径>`（依赖 `kuake delete`
    的目录语义）。离线测试只用 fake kuake 验证了参数与信封判定，**未在真实夸克
    客户端上实测目录递归删除**；首次使用前先在可丢弃测试目录确认，或保守地逐文件删除。
+6. 删除非 `.sha256` 普通文件成功后，若远端存在精确同名的 `<name>.sha256` 旁文件，
+   默认一并删除并在 JSON 返回 `sidecar_deleted: bool`；加 `--keep-sidecar` 可保留。
+   目录、`.sha256` 自身与其他旧备份不会被自动清理。
 
-`upload` 的 `--prefix` 必须是 14 位数字且非空：`--prefix ""` 属于参数校验错误，
+`upload` 接受 1 个或多个本地路径。单路径的用法、JSON 结构与退出码与原先完全一致；
+多路径未显式传 `--prefix` 时，整批共享同一个 14 位北京时间前缀逐个快照上传，
+每个成功项仍按原有字段按行输出 JSON。某一项失败时继续处理其余路径，stderr 报告
+失败路径并汇总已成功项，最终返回非零退出码（取首个失败的退出码）。
+`--prefix` 必须是 14 位数字且非空：`--prefix ""` 属于参数校验错误，
 退出码 2，不会悄悄回退成当前时间。`--to` 规则同 `[remote].dir`：非空、以 `/` 开头，
 不含 `..` 段、反斜杠或控制字符。目录归档与否由 `PushOutcome.archived` 标明，
 上传 JSON 也包含该字段，界面据此打印「已归档」而不是按文件名后缀猜测。
@@ -527,7 +541,7 @@ JSON 输出为行 JSON（每行一个对象）：
 {"name": "20261029100147-novel.db", "size": 1713913856, "sha256": "...", "archived": false}
 {"name": "20261029100147-novel.db", "path": "/home/user/download/20261029100147-novel.db", "size": 1713913856, "sha256_verified": true, "extracted": false}
 {"name": "20261029100147-novel.db", "size": 1713913856, "dir": false, "mtime": 1761700000.0}
-{"name": "20261029100147-novel.db", "deleted": true, "recursive": false}
+{"name": "20261029100147-novel.db", "deleted": true, "recursive": false, "sidecar_deleted": true}
 ```
 
 `doctor --json` 每行输出：
@@ -563,6 +577,10 @@ JSON 输出为行 JSON（每行一个对象）：
 连大小都不比对，还返回成功。唯一的办法是让文件名永不重复。
 
 `.sha256` 是拉库时的内容凭证。没有它就只核对字节数。
+
+显式 `websync rm <name>` 删除普通文件成功后会联动删除精确同名的 `<name>.sha256`
+旁文件（`--keep-sidecar` 可保留），避免残留旁文件导致同前缀重传撞 `SKIPPED`；
+其他旧备份不会被自动清理。
 
 注意：这个摘要是**快照文件**的，不是源库的。`.backup` 复制的是页，不是字节，
 所以快照的 sha256 与 `apps/server/db/database/novel.db` 的 sha256 必然不同。
@@ -700,3 +718,18 @@ uv run pytest
 .venv/bin/python -m compileall -q src test
 bash -n install.sh start_webSync.sh
 ```
+
+### 待补真实云端手测项
+
+本轮自动化测试全程离线（`kuake` / `goquark` / `rclone` 都用替身，只读写临时目录），
+不触碰远端线上文件，也不执行 Google Drive OAuth 交互。以下两项必须用真实云端凭据
+各补一次手测后再放行生产：
+
+1. **Google Drive 首次真实 OAuth 收发**：用真实 `config/rclone.conf` 完成一次
+   `rclone config` / 授权、`doctor`、上传（含目录归档）与下载解包，确认 token、
+   权限 600 与真实远端行为符合预期。
+2. **夸克真实 `rm --recursive`**：在可丢弃的真实夸克测试目录上执行
+   `websync --provider quark rm <目录> --recursive`，确认真实 `kuake delete`
+   的目录递归语义与 JSON 信封判定（离线测试仅用 fake kuake 覆盖）。
+
+未完成上述手测前，不要用 WebSync 对真实夸克目录执行递归删除。

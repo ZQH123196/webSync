@@ -134,3 +134,126 @@ def test_steps_prints_flow_with_configured_paths(config, sandbox: Sandbox) -> No
     assert "推库（本机 → 网盘）" in result.output
     assert "拉库（网盘 → 本机）" in result.output
     assert str(sandbox.db_dir) in result.output
+
+
+def test_upload_single_path_json_shape_remains_compatible(
+    config, sandbox: Sandbox
+) -> None:
+    local = sandbox.db_dir / "a.txt"
+    local.write_text("A", encoding="utf-8")
+
+    result = RUNNER.invoke(
+        app,
+        [
+            "-c", str(config.path), "upload", str(local),
+            "--prefix", "20260101000000", "--json",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    lines = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
+    assert len(lines) == 1
+    assert set(lines[0]) == {"name", "size", "sha256", "archived"}
+    assert lines[0]["name"] == "20260101000000-a.txt"
+    assert lines[0]["archived"] is False
+
+
+def test_upload_multiple_paths_share_batch_prefix_and_line_json(
+    config, sandbox: Sandbox
+) -> None:
+    first = sandbox.db_dir / "a.txt"
+    second = sandbox.db_dir / "b.txt"
+    first.write_text("A", encoding="utf-8")
+    second.write_text("B", encoding="utf-8")
+
+    result = RUNNER.invoke(
+        app,
+        [
+            "-c", str(config.path), "upload",
+            str(first), str(second), "--json",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    lines = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
+    assert len(lines) == 2
+    names = [line["name"] for line in lines]
+    prefixes = [name.split("-", 1)[0] for name in names]
+    assert prefixes[0] == prefixes[1]
+    assert len(prefixes[0]) == 14 and prefixes[0].isdigit()
+    assert names == [f"{prefixes[0]}-a.txt", f"{prefixes[0]}-b.txt"]
+    assert all(set(line) == {"name", "size", "sha256", "archived"} for line in lines)
+    assert (sandbox.remote / names[0]).is_file()
+    assert (sandbox.remote / names[1]).is_file()
+
+
+def test_upload_multiple_paths_honor_explicit_prefix(
+    config, sandbox: Sandbox
+) -> None:
+    first = sandbox.db_dir / "a.txt"
+    second = sandbox.db_dir / "b.txt"
+    first.write_text("A", encoding="utf-8")
+    second.write_text("B", encoding="utf-8")
+
+    result = RUNNER.invoke(
+        app,
+        [
+            "-c", str(config.path), "upload",
+            str(first), str(second),
+            "--prefix", "20260101000000", "--json",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    lines = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
+    assert [line["name"] for line in lines] == [
+        "20260101000000-a.txt",
+        "20260101000000-b.txt",
+    ]
+
+
+def test_upload_multiple_paths_partial_failure_reports_success_and_exits_nonzero(
+    config, sandbox: Sandbox
+) -> None:
+    good = sandbox.db_dir / "good.txt"
+    good.write_text("ok", encoding="utf-8")
+    missing = sandbox.root / "missing.txt"
+
+    result = RUNNER.invoke(
+        app,
+        [
+            "-c", str(config.path), "upload",
+            str(good), str(missing), "--json",
+        ],
+    )
+
+    assert result.exit_code == 1
+    lines = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
+    assert len(lines) == 1
+    name = lines[0]["name"]
+    assert name.endswith("-good.txt")
+    assert (sandbox.remote / name).is_file()
+    assert "missing.txt" in result.stderr
+    assert "已成功 1 项" in result.stderr
+    assert name in result.stderr
+
+
+def test_upload_multiple_paths_invalid_prefix_rejected_before_any_upload(
+    config, sandbox: Sandbox
+) -> None:
+    first = sandbox.db_dir / "a.txt"
+    second = sandbox.db_dir / "b.txt"
+    first.write_text("A", encoding="utf-8")
+    second.write_text("B", encoding="utf-8")
+
+    result = RUNNER.invoke(
+        app,
+        [
+            "-c", str(config.path), "upload",
+            str(first), str(second), "--prefix", "bad", "--json",
+        ],
+    )
+
+    assert result.exit_code == 2
+    assert list(sandbox.remote.glob("*-a.txt")) == []
+    assert list(sandbox.remote.glob("*-b.txt")) == []

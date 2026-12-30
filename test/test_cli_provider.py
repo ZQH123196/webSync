@@ -87,8 +87,10 @@ def test_cli_gdrive_upload_stat_download_rm_json(config, sandbox: Sandbox) -> No
         "name": name,
         "deleted": True,
         "recursive": False,
+        "sidecar_deleted": True,
     }
     assert not (sandbox.remote / name).exists()
+    assert not (sandbox.remote / f"{name}.sha256").exists()
 
 
 def test_cli_gdrive_upload_directory_archive_and_extract(config, sandbox: Sandbox) -> None:
@@ -543,3 +545,137 @@ def test_cli_wildcard_filename_upload_stat_download_and_rm_rejected(
     removed = RUNNER.invoke(app, [*cfg, "rm", name])
     assert removed.exit_code == 2
     assert (sandbox.remote / name).is_file()
+
+
+def test_cli_quark_rm_deletes_sidecar_and_keep_sidecar_preserves_it(
+    config, sandbox: Sandbox
+) -> None:
+    cfg = ["-c", str(config.path)]
+    name = f"{PREFIX}-novel.db"
+    sidecar = f"{name}.sha256"
+    (sandbox.remote / name).write_text("main", encoding="utf-8")
+    (sandbox.remote / sidecar).write_text("digest  x\n", encoding="utf-8")
+
+    removed = RUNNER.invoke(app, [*cfg, "rm", name, "--json"])
+    assert removed.exit_code == 0, removed.output
+    assert _lines(removed.output)[0] == {
+        "name": name,
+        "deleted": True,
+        "recursive": False,
+        "sidecar_deleted": True,
+    }
+    assert not (sandbox.remote / name).exists()
+    assert not (sandbox.remote / sidecar).exists()
+
+    kept_name = f"{PREFIX}-system.db"
+    kept_sidecar = f"{kept_name}.sha256"
+    (sandbox.remote / kept_name).write_text("main", encoding="utf-8")
+    (sandbox.remote / kept_sidecar).write_text("digest  x\n", encoding="utf-8")
+
+    kept = RUNNER.invoke(app, [*cfg, "rm", kept_name, "--keep-sidecar", "--json"])
+    assert kept.exit_code == 0, kept.output
+    assert _lines(kept.output)[0] == {
+        "name": kept_name,
+        "deleted": True,
+        "recursive": False,
+        "sidecar_deleted": False,
+    }
+    assert not (sandbox.remote / kept_name).exists()
+    assert (sandbox.remote / kept_sidecar).is_file()
+
+    sha_name = f"{PREFIX}-other.db.sha256"
+    (sandbox.remote / sha_name).write_text("digest  x\n", encoding="utf-8")
+    (sandbox.remote / f"{sha_name}.sha256").write_text("nested\n", encoding="utf-8")
+    only_sha = RUNNER.invoke(app, [*cfg, "rm", sha_name, "--json"])
+    assert only_sha.exit_code == 0, only_sha.output
+    assert _lines(only_sha.output)[0]["sidecar_deleted"] is False
+    assert not (sandbox.remote / sha_name).exists()
+    assert (sandbox.remote / f"{sha_name}.sha256").is_file()
+
+
+def test_cli_quark_rm_recursive_directory_keeps_named_sidecar(
+    config, sandbox: Sandbox
+) -> None:
+    folder = sandbox.remote / "20260101000000-备份"
+    folder.mkdir(parents=True)
+    (folder / "a.txt").write_text("A", encoding="utf-8")
+    sidecar = sandbox.remote / f"{folder.name}.sha256"
+    sidecar.write_text("digest  x\n", encoding="utf-8")
+
+    removed = RUNNER.invoke(
+        app, ["-c", str(config.path), "rm", folder.name, "--recursive", "--json"]
+    )
+
+    assert removed.exit_code == 0, removed.output
+    assert _lines(removed.output)[0]["sidecar_deleted"] is False
+    assert not folder.exists()
+    assert sidecar.is_file()
+
+
+def test_cli_quark_archive_flag_and_default_false(config, sandbox: Sandbox) -> None:
+    folder = sandbox.db_dir / "备份"
+    (folder / "子目录").mkdir(parents=True)
+    (folder / "a.txt").write_text("A", encoding="utf-8")
+    (folder / "子目录" / "b.txt").write_text("B", encoding="utf-8")
+    cfg = ["-c", str(config.path)]
+
+    per_file = RUNNER.invoke(
+        app, [*cfg, "upload", str(folder), "--prefix", PREFIX, "--json"]
+    )
+    assert per_file.exit_code == 0, per_file.output
+    payload = _lines(per_file.output)[0]
+    assert payload["name"] == "a.txt"
+    assert payload["archived"] is False
+    assert not (sandbox.remote / f"{PREFIX}-备份.tar").exists()
+    assert (sandbox.remote / f"{PREFIX}-备份" / "子目录" / "b.txt").is_file()
+
+    archived = RUNNER.invoke(
+        app,
+        [*cfg, "upload", str(folder), "--prefix", PREFIX, "--archive", "--json"],
+    )
+    assert archived.exit_code == 0, archived.output
+    archive_name = f"{PREFIX}-备份.tar"
+    archive_payload = _lines(archived.output)[0]
+    assert archive_payload["name"] == archive_name
+    assert archive_payload["archived"] is True
+    assert (sandbox.remote / archive_name).is_file()
+    assert (sandbox.remote / f"{archive_name}.sha256").is_file()
+
+    download = RUNNER.invoke(
+        app,
+        [*cfg, "download", archive_name, "--to", str(sandbox.root / "inbox"), "--json"],
+    )
+    assert download.exit_code == 0, download.output
+    result = _lines(download.output)[0]
+    assert result["extracted"] is True
+    assert result["sha256_verified"] is True
+    extracted = Path(result["path"])
+    assert (extracted / "a.txt").read_text(encoding="utf-8") == "A"
+    assert (extracted / "子目录" / "b.txt").read_text(encoding="utf-8") == "B"
+
+
+def test_cli_quark_archive_enabled_by_config(config, sandbox: Sandbox) -> None:
+    config.path.write_text(
+        config.path.read_text(encoding="utf-8")
+        + "\n[providers.quark]\narchive_dirs = true\n",
+        encoding="utf-8",
+    )
+    folder = sandbox.db_dir / "备份"
+    folder.mkdir()
+    (folder / "a.txt").write_text("A", encoding="utf-8")
+
+    result = RUNNER.invoke(
+        app,
+        [
+            "-c", str(config.path),
+            "upload", str(folder),
+            "--prefix", PREFIX,
+            "--json",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    payload = _lines(result.output)[0]
+    assert payload["name"] == f"{PREFIX}-备份.tar"
+    assert payload["archived"] is True
+    assert (sandbox.remote / f"{PREFIX}-备份.tar").is_file()

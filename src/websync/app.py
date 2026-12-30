@@ -411,10 +411,7 @@ class WebSyncApp(App[None]):
         if row.name == "..":
             return ".. 是上级目录：按 Enter"
         if row.is_dir:
-            if (
-                self.provider.supports_archive
-                and self.config.gdrive.archive_dirs
-            ):
+            if self.provider.supports_archive and self.provider.default_archive_dirs:
                 return f"选中 {row.name}/：按 u 打包成不压缩 .tar 上传（归档模式）"
             if self.provider.supports_archive:
                 return f"选中 {row.name}/：按 u 逐文件上传整个目录（归档已关闭）"
@@ -827,7 +824,11 @@ class WebSyncApp(App[None]):
                 f"目录上传归档模式：{archive_state}。"
             )
         else:
-            note = "上传通道：夸克网盘（kuake 上传，goquark 下载）。"
+            archive_state = "开启" if self.provider.default_archive_dirs else "关闭"
+            note = (
+                "上传通道：夸克网盘（kuake 上传，goquark 下载）；"
+                f"目录上传归档模式：{archive_state}。"
+            )
         screen = UploadConfirmScreen(
             source=source,
             remote_dir=remote_dir,

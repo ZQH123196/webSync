@@ -219,14 +219,27 @@ class SyncClient:
         remote_dir: str | None = None,
         *,
         recursive: bool = False,
+        keep_sidecar: bool = False,
         cancel: CancelToken | None = None,
-    ) -> None:
+    ) -> bool:
+        """删除远端单个目标，返回是否连带删除了同名 ``.sha256`` 旁文件。
+
+        显式删除非 ``.sha256`` 普通文件成功后，默认清理精确同名的
+        ``<name>.sha256`` 旁文件；``keep_sidecar=True`` 可保留。目录与
+        ``.sha256`` 自身不触发旁文件清理，也不触碰其他旧备份。
+        """
         try:
             remote.validate_delete_name(name)
         except ValueError as exc:
             raise WebSyncError(KIND_CONFIG, str(exc)) from exc
         target_dir = remote_dir or self.config.remote_dir
-        entry = self.provider.stat(target_dir, name, cancel=cancel)
+        entries = self.provider.list_entries(
+            target_dir,
+            cancel=cancel,
+            allow_missing=True,
+            include_sidecars=True,
+        )
+        entry = remote.find(entries, name)
         if entry is None:
             raise WebSyncError(KIND_TRANSFER, f"远端不存在：{name}")
         if entry.is_dir and not recursive:
@@ -242,6 +255,24 @@ class SyncClient:
             recursive=recursive,
             cancel=cancel,
         )
+        sidecar_deleted = False
+        if (
+            not keep_sidecar
+            and not entry.is_dir
+            and not name.endswith(SHA256_SUFFIX)
+        ):
+            sidecar_name = f"{name}{SHA256_SUFFIX}"
+            sidecar = remote.find(entries, sidecar_name)
+            if sidecar is not None and not sidecar.is_dir:
+                self.provider.delete(
+                    target_dir,
+                    sidecar_name,
+                    is_dir=False,
+                    recursive=False,
+                    cancel=cancel,
+                )
+                sidecar_deleted = True
+        return sidecar_deleted
 
     def _wait_for_remote(
         self,
@@ -601,7 +632,7 @@ class SyncClient:
             raise WebSyncError(
                 KIND_CONFIG,
                 f"{provider.label} 不支持目录归档",
-                problems=["目录归档只用于 gdrive；去掉 --archive 即可"],
+                problems=["当前 Provider 未开放目录归档；去掉 --archive 即可"],
             )
 
         stamp = prefix if prefix is not None else make_prefix()
@@ -1006,10 +1037,16 @@ def delete_remote(
     remote_dir: str | None = None,
     *,
     recursive: bool = False,
+    keep_sidecar: bool = False,
     cancel: CancelToken | None = None,
-) -> None:
-    _client(config, toolset).delete_remote(
-        name, remote_dir, recursive=recursive, cancel=cancel
+) -> bool:
+    """删除远端单个目标，返回是否连带删除了同名 ``.sha256`` 旁文件。"""
+    return _client(config, toolset).delete_remote(
+        name,
+        remote_dir,
+        recursive=recursive,
+        keep_sidecar=keep_sidecar,
+        cancel=cancel,
     )
 
 

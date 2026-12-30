@@ -16,6 +16,8 @@ STEPS_TEMPLATE = """\
 {upload_dir}
 远端目录（[remote].dir）
 {remote_dir}
+目录归档开关（[providers.quark].archive_dirs）
+{archive_mode}
 
 推库（本机 → 网盘）
 1. ./start_webSync.sh
@@ -63,6 +65,12 @@ g 跳转  h 历史  r 刷新  ? 说明  Esc 中断  q 退出
 下载
 1. 按 1 切到远端窗口，选中文件按 d。
 2. 有 .sha256 就校验内容，没有只核对字节数。
+
+目录与归档
+- [providers.quark].archive_dirs = false 时逐文件上传，保持目录结构（默认）。
+- 开启后目录打包为不压缩 20261031112851-目录名.tar，并带 .sha256 旁文件。
+- 命令行可用 --archive / --no-archive 临时覆盖配置。
+- 下载归档约定的 .tar 会自动校验并安全解包到本地目录。
 
 注意
 - 别传 novel.db.bak-* 这类旧备份，会白占一次快照与上传。
@@ -181,5 +189,12 @@ def build_help_text(config: Config) -> str:
             archive_mode=archive_mode,
         )
         return f"{steps}\n{GDRIVE_HELP_TEXT}"
-    steps = STEPS_TEMPLATE.format(upload_dir=upload, remote_dir=config.remote_dir)
+    archive_mode = (
+        "开启：目录打包为不压缩 .tar" if config.quark.archive_dirs else "关闭：逐文件上传"
+    )
+    steps = STEPS_TEMPLATE.format(
+        upload_dir=upload,
+        remote_dir=config.remote_dir,
+        archive_mode=archive_mode,
+    )
     return f"{steps}\n{HELP_TEXT}"

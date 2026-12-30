@@ -31,6 +31,7 @@ def test_provider_defaults_to_quark(tmp_path: Path) -> None:
     loaded = config_module.load(_write(tmp_path / "c.toml", BASE))
 
     assert loaded.provider == "quark"
+    assert loaded.quark.archive_dirs is False
     assert loaded.gdrive.remote == "gdrive:"
     assert loaded.gdrive.transfers == 4
     assert loaded.gdrive.multi_thread_streams == 8
@@ -161,6 +162,8 @@ def test_template_contains_provider_and_gdrive_without_secrets() -> None:
     assert 'provider = "quark"' in template
     assert "[providers.gdrive]" in template
     assert "rclone_config" in template
+    assert "[providers.quark]" in template
+    assert "archive_dirs = false" in template
     assert "archive_dirs" in template
     assert "access_token" not in template
     assert "refresh_token" not in template
@@ -305,3 +308,31 @@ def test_write_template_output_matches_committed_config(tmp_path: Path) -> None:
 
     assert written.read_text(encoding="utf-8") == committed.read_text(encoding="utf-8")
     assert written.read_text(encoding="utf-8") == config_module.CONFIG_TEMPLATE
+
+
+def test_quark_archive_dirs_can_be_enabled(tmp_path: Path) -> None:
+    text = BASE + "\n[providers.quark]\narchive_dirs = true\n"
+
+    loaded = config_module.load(_write(tmp_path / "c.toml", text))
+
+    assert loaded.quark.archive_dirs is True
+
+
+def test_invalid_quark_archive_dirs_is_config_error(tmp_path: Path) -> None:
+    text = BASE + '\n[providers.quark]\narchive_dirs = "yes"\n'
+
+    with pytest.raises(WebSyncError) as caught:
+        config_module.load(_write(tmp_path / "c.toml", text))
+
+    assert caught.value.kind == KIND_CONFIG
+    joined = "\n".join(caught.value.problems)
+    assert "[providers.quark].archive_dirs" in joined
+
+
+def test_providers_quark_table_must_be_table(tmp_path: Path) -> None:
+    text = BASE + '\n[providers]\nquark = "bad"\n'
+
+    with pytest.raises(WebSyncError) as caught:
+        config_module.load(_write(tmp_path / "c.toml", text))
+
+    assert any("[providers.quark]" in problem for problem in caught.value.problems)

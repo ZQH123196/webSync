@@ -291,12 +291,17 @@ def require_upload_ok(result_stdout: str, expected: int, name: str) -> None:
 class QuarkProvider(RemoteProvider):
     name = "quark"
     label = "夸克网盘"
-    supports_archive = False
+    supports_archive = True
     same_name_hint = "kuake 遇同名会静默跳过且不比对大小，换一个时间戳前缀重来"
+
+    @property
+    def default_archive_dirs(self) -> bool:
+        return self.settings.archive_dirs
 
     def __init__(self, config: Config, toolset: Toolset) -> None:
         self.config = config
         self.toolset = toolset
+        self.settings = config.quark
 
     # ---------------- 基础操作 ----------------
 

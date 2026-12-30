@@ -42,6 +42,7 @@ DEFAULT_GDRIVE_FAST_LIST = True
 DEFAULT_GDRIVE_RETRIES = 3
 DEFAULT_GDRIVE_LOW_LEVEL_RETRIES = 10
 DEFAULT_GDRIVE_ARCHIVE_DIRS = True
+DEFAULT_QUARK_ARCHIVE_DIRS = False
 
 CONFIG_TEMPLATE = """\
 # WebSync 配置。跟着项目走，复制整个目录即可使用。
@@ -75,6 +76,11 @@ sqlite3_bin = "sqlite3"
 # 放项目里，整包复制就能用。含会话 cookie，等同密码，不入 git。
 goquark_config = "config/goquark.json"
 
+[providers.quark]
+# 夸克目录上传默认是否打包为不压缩 .tar。默认 false 兼容既有逐文件目录习惯。
+# 可用 `websync upload --archive` 临时开启，`--no-archive` 临时关闭。
+archive_dirs = false
+
 [providers.gdrive]
 # Google Drive + rclone 配置。使用 quark 时本段也会校验，但不会调用 rclone。
 # rclone 可执行文件。留空表示依次在项目 bin/、PATH、~/.local/bin 里探测。
@@ -100,6 +106,11 @@ low_level_retries = 10
 # 可用 `websync upload --no-archive` 临时关闭，改为逐文件上传。
 archive_dirs = true
 """
+
+
+@dataclass(frozen=True)
+class QuarkConfig:
+    archive_dirs: bool
 
 
 @dataclass(frozen=True)
@@ -132,6 +143,7 @@ class Config:
     goquark_bin: str
     sqlite3_bin: str
     goquark_config: Path
+    quark: QuarkConfig
     gdrive: GdriveConfig
 
     def start_dir(self) -> Path:
@@ -235,6 +247,25 @@ def _binary_setting(raw: str) -> str:
     if "/" in value or "\\" in value:
         return str(_absolute(value))
     return value
+
+
+def _parse_quark(raw: dict, problems: list[str]) -> QuarkConfig:
+    section = raw.get("providers")
+    table: object = None
+    if isinstance(section, dict):
+        table = section.get("quark")
+        if table is not None and not isinstance(table, dict):
+            problems.append("[providers.quark] 必须是表")
+            table = None
+    quark_table: dict = table if isinstance(table, dict) else {}
+    archive_dirs = _boolean(
+        quark_table,
+        "archive_dirs",
+        DEFAULT_QUARK_ARCHIVE_DIRS,
+        "[providers.quark].archive_dirs",
+        problems,
+    )
+    return QuarkConfig(archive_dirs=archive_dirs)
 
 
 def _parse_gdrive(raw: dict, problems: list[str]) -> GdriveConfig:
@@ -433,6 +464,7 @@ def load(path: Path | None = None, *, provider: str | None = None) -> Config:
         str(tools.get("goquark_config", "")).strip() or DEFAULT_GOQUARK_CONFIG
     )
 
+    quark = _parse_quark(raw, problems)
     gdrive = _parse_gdrive(raw, problems)
 
     if problems:
@@ -448,6 +480,7 @@ def load(path: Path | None = None, *, provider: str | None = None) -> Config:
         goquark_bin=goquark_bin,
         sqlite3_bin=sqlite3_bin,
         goquark_config=goquark_config,
+        quark=quark,
         gdrive=gdrive,
     )
 

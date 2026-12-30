@@ -29,6 +29,11 @@ sqlite3_bin = "sqlite3"
 # 放项目里，整包复制就能用。含会话 cookie，等同密码，不入 git。
 goquark_config = "config/goquark.json"
 
+[providers.quark]
+# 夸克目录上传默认是否打包为不压缩 .tar。默认 false 兼容既有逐文件目录习惯。
+# 可用 `websync upload --archive` 临时开启，`--no-archive` 临时关闭。
+archive_dirs = false
+
 [providers.gdrive]
 # Google Drive + rclone 配置。使用 quark 时本段也会校验，但不会调用 rclone。
 # rclone 可执行文件。留空表示依次在项目 bin/、PATH、~/.local/bin 里探测。
